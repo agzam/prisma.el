@@ -1,5 +1,6 @@
 ELPA_DIR = $(CURDIR)/.elpa
 SANDBOX_DIR = $(CURDIR)/.sandbox
+TEST_CHECK_URL = https://github.com/agzam/test-check.el
 
 # -Q alone still writes eln-cache trampolines and other state under ~/.emacs.d.
 EMACS_Q = emacs -Q --batch --init-directory="$(SANDBOX_DIR)"
@@ -23,17 +24,23 @@ help:
 	@echo "  make check-compile     Check for clean byte-compilation"
 	@echo "  make clean             Remove compiled files"
 
-$(ELPA_DIR):
+$(SANDBOX_DIR):
+	@mkdir -p $(SANDBOX_DIR)
+
+# package-vc-install records the clone in the sandbox's projects.eld and
+# fails when the directory is missing.  test-check is not on MELPA yet.
+$(ELPA_DIR): | $(SANDBOX_DIR)
 	@echo "Installing dependencies..."
 	$(EMACS_BATCH) \
 	--eval "(package-refresh-contents)" \
 	--eval "(package-install 'buttercup)" \
-	--eval "(package-install 'markdown-mode)"
+	--eval "(package-install 'markdown-mode)" \
+	--eval "(package-vc-install \"$(TEST_CHECK_URL)\")"
 
 deps: $(ELPA_DIR)
 
 test: $(ELPA_DIR)
-	$(EMACS_BATCH) --directory . \
+	$(EMACS_BATCH) --directory . --directory test \
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
 	-l test/prisma-tests.el \
 	-l test/prisma-diff-tests.el \
@@ -43,7 +50,7 @@ test: $(ELPA_DIR)
 	--funcall buttercup-run
 
 test-e2e: $(ELPA_DIR)
-	$(EMACS_BATCH) --directory . \
+	$(EMACS_BATCH) --directory . --directory test \
 	--eval "(dolist (d '(\"$(HOME)/.emacs.d/.local/.cache/tree-sitter\" \"$(HOME)/.emacs.d/.local/cache/tree-sitter\" \"$(HOME)/.emacs.d/tree-sitter\")) (when (file-directory-p d) (push d treesit-extra-load-path)))" \
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
 	-l test/prisma-tests.el \

@@ -247,21 +247,29 @@ This is the rule of `org-unescape-code-in-string'."
      :source-format 'org
      :children blocks)))
 
-(defun prisma-org--collect-block-body (lines start-i cur-pos end-regex)
+(defun prisma-org--collect-block-body (lines start-i cur-pos end-regex
+                                             &optional begin-regex)
   "Collect body lines from LINES at START-I (byte CUR-POS) until END-REGEX matches.
 The matching line (compared against its downcase) is consumed but not
-included in the body.  Returns plist (:body BODY-LINES :end-i I :end-pos POS).
-If END-REGEX never matches, BODY-LINES is everything to end of LINES."
+included in the body.  A line matching BEGIN-REGEX opens a nested block
+that needs its own end line.  Returns plist (:body BODY-LINES :end-i I
+:end-pos POS).  If END-REGEX never matches, BODY-LINES runs to the end."
   (cl-loop with pos = cur-pos
            with body = nil
+           with depth = 0
            for i from start-i below (length lines)
            for bline = (nth i lines)
-           if (string-match end-regex (downcase bline))
+           for key = (downcase bline)
+           if (and (= depth 0) (string-match end-regex key))
              return (list :body (nreverse body)
                           :end-i (1+ i)
                           :end-pos (+ pos (length bline) 1))
            else do (push bline body)
                    (setq pos (+ pos (length bline) 1))
+                   (cond ((and begin-regex (string-match begin-regex key))
+                          (setq depth (1+ depth)))
+                         ((string-match end-regex key)
+                          (setq depth (1- depth))))
            finally return (list :body (nreverse body)
                                 :end-i i
                                 :end-pos pos)))
@@ -329,7 +337,7 @@ If END-REGEX never matches, BODY-LINES is everything to end of LINES."
                  (after-begin-pos (+ cur-pos (length line) 1))
                  (collected (prisma-org--collect-block-body
                              lines (1+ i) after-begin-pos
-                             "^#\\+end_quote"))
+                             "^#\\+end_quote" "^#\\+begin_quote"))
                  (inner-blocks (prisma-org--parse-blocks
                                 (plist-get collected :body)
                                 after-begin-pos)))
@@ -497,35 +505,42 @@ the parsed cell text so the model stores logical content."
         (while (and (< cell-start (length line))
                     (setq next-pipe (prisma-org--find-cell-pipe
                                      line cell-start)))
-          (let* ((raw (substring line cell-start next-pipe))
-                 (lead (- (length raw)
-                          (length (string-trim-left raw))))
-                 (trimmed (string-trim raw))
-                 ;; Unescape "\|" -> "|" so the model stores the
-                 ;; logical pipe character.  The renderer re-escapes.
-                 (unescaped (replace-regexp-in-string
-                             "\\\\|" "|" trimmed))
-                 (content-start (+ line-start cell-start lead))
-                 (children (if (string-empty-p unescaped)
-                               nil
-                             (prisma-org--parse-inlines
-                              unescaped content-start))))
-            (push (prisma-model-table-cell
-                   :children children
-                   :start (+ line-start cell-start)
-                   :end (+ line-start next-pipe)
-                   :source-format 'org)
-                  cells))
-          (setq cell-start (1+ next-pipe)))))
+          (push (prisma-org--parse-table-cell
+                 (substring line cell-start next-pipe)
+                 (+ line-start cell-start) (+ line-start next-pipe))
+                cells)
+          (setq cell-start (1+ next-pipe)))
+        ;; Org reads text after the last pipe as a cell, and "|" alone as
+        ;; a row of one empty cell.
+        (let ((rest (substring line (min cell-start (length line)))))
+          (when (or (null cells) (not (string-empty-p (string-trim rest))))
+            (push (prisma-org--parse-table-cell
+                   rest (+ line-start (min cell-start (length line))) line-end)
+                  cells)))))
     (prisma-model-table-row
      :children (nreverse cells)
      :start line-start
      :end line-end
      :source-format 'org)))
 
+(defun prisma-org--parse-table-cell (raw start end)
+  "Return the `table-cell' node for RAW, the text between two pipes.
+START and END are the byte positions of RAW."
+  (let* ((lead (- (length raw) (length (string-trim-left raw))))
+         ;; Unescape "\|" -> "|" so the model stores the logical pipe
+         ;; character.
+         (unescaped (replace-regexp-in-string "\\\\|" "|" (string-trim raw))))
+    (prisma-model-table-cell
+     :children (unless (string-empty-p unescaped)
+                 (prisma-org--parse-inlines unescaped (+ start lead)))
+     :start start
+     :end end
+     :source-format 'org)))
+
 (defun prisma-org--parse-paragraph (lines start-i pos)
   "Parse a paragraph starting at START-I in LINES at byte POS.
-Collects consecutive non-blank, non-structural lines.
+Collects the first line and the non-blank, non-structural lines after it,
+so a line no other block takes, such as a stray #+end_src, still moves on.
 Returns (paragraph-node next-i next-pos)."
   (let ((para-lines nil)
         (i start-i)
@@ -534,13 +549,14 @@ Returns (paragraph-node next-i next-pos)."
         (para-start pos))
     (while (and (< i nlines)
                 (let ((line (nth i lines)))
-                  (and (not (string-empty-p (string-trim line)))
-                       (not (string-match "^\\*+ " line))
-                       (not (string-match "^#\\+begin_" (downcase line)))
-                       (not (string-match "^#\\+end_" (downcase line)))
-                       (not (string-match "^-\\{5,\\}$" line))
-                       (not (string-match "^\\s-*|" line))
-                       (not (string-match "^\\(?:- \\|[0-9]+\\. \\)" line)))))
+                  (or (= i start-i)
+                      (and (not (string-empty-p (string-trim line)))
+                           (not (string-match "^\\*+ " line))
+                           (not (string-match "^#\\+\\(?:begin\\|end\\)_\\(?:src\\|quote\\)"
+                                              (downcase line)))
+                           (not (string-match "^-\\{5,\\}$" line))
+                           (not (string-match "^\\s-*|" line))
+                           (not (string-match "^\\(?:- \\|[0-9]+\\. \\)" line))))))
       (push (nth i lines) para-lines)
       (setq cur-pos (+ cur-pos (length (nth i lines)) 1))
       (setq i (1+ i)))
@@ -592,14 +608,15 @@ Returns (paragraph-node next-i next-pos)."
            (body (prisma-org--escape-code
                   (or (prisma-model-prop node :body) ""))))
        (concat "#+begin_src " lang "\n" body
-               (if (string-suffix-p "\n" body) "" "\n")
+               (if (or (string-empty-p body) (string-suffix-p "\n" body)) "" "\n")
                "#+end_src")))
     ('list (prisma-org--render-list node))
     ('list-item (prisma-org--render-list-item node nil))
     ('blockquote
-     (let ((content (mapconcat #'prisma-org--render-node
-                               (prisma-model-children node) "\n")))
-       (concat "#+begin_quote\n" content "\n#+end_quote")))
+     (let ((content (prisma-org--render-blocks (prisma-model-children node))))
+       (concat "#+begin_quote\n" content
+               (if (string-empty-p content) "" "\n")
+               "#+end_quote")))
     ('table (prisma-org--render-table node))
     ('horiz-rule "-----")
     ('passthrough
@@ -641,16 +658,24 @@ otherwise emits an unordered \"- \" marker."
             content)))
 
 (defun prisma-org--render-cell-content (cell)
-  "Render CELL's inline children to a string (no surrounding padding)."
-  (mapconcat #'prisma-org--render-node
+  "Render CELL's inline children to a string (no surrounding padding).
+A pipe comes out as \\|, the escape the parser reads, except in a
+`passthrough' child, which already holds its escape."
+  (mapconcat (lambda (child)
+               (let ((rendered (prisma-org--render-node child)))
+                 (if (eq (prisma-model-type child) 'passthrough)
+                     rendered
+                   (replace-regexp-in-string "|" "\\\\|" rendered))))
              (prisma-model-children cell) ""))
 
 (defun prisma-org--render-table (node)
   "Render a `table' NODE to Org syntax.
 Columns are padded to the widest cell content (via `string-width').
 Separators use `+' between column blocks; cells are left-aligned."
-  (let* ((widths (prisma-model-table-column-widths
-                  node #'prisma-org--render-cell-content))
+  (let* ((widths (or (prisma-model-table-column-widths
+                      node #'prisma-org--render-cell-content)
+                     ;; A table of hlines alone still needs a column.
+                     '(1)))
          (ncols (length widths))
          (pad-cell
           (lambda (cell col)

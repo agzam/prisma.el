@@ -298,34 +298,28 @@ MIRROR-TEXTS are needed to inspect unmatched nodes."
          (>= n num-old-nodes)
          ;; High coverage: nearly all old nodes matched
          (>= matched (- num-old-nodes 3))
-         ;; Unmatched new children are parser artifacts, not user content.
-         ;; Accept if: each unmatched node's text is found in a matched
-         ;; node, OR total unmatched chars < 2% of document size.
-         (let ((doc-len (length new-mirror))
-               (unmatched-chars 0)
-               (all-found t))
-           (cl-loop
-            for i from 0 below n
-            for v = (aref matches i)
-            unless v do
-            (let* ((node (nth i new-children))
-                   (txt (string-trim
-                         (substring new-mirror
-                                    (prisma-model-start node)
-                                    (prisma-model-end node)))))
-              (cl-incf unmatched-chars (length txt))
-              (unless (or (string-empty-p txt)
-                          (cl-loop
-                           for j from 0 below n
-                           for vj = (aref matches j)
-                           thereis
-                           (and vj
-                                (< vj (length mirror-texts))
-                                (string-search txt
-                                               (aref mirror-texts vj)))))
-                (setq all-found nil))))
-           (or all-found
-               (< unmatched-chars (/ doc-len 50)))))))
+         ;; Unmatched new children are parser artifacts, not user content:
+         ;; each one's text is found in a matched node.  Patching skips
+         ;; unmatched children, so user content must take the other path.
+         (cl-loop
+          for i from 0 below n
+          for v = (aref matches i)
+          always
+          (or v
+              (let* ((node (nth i new-children))
+                     (txt (string-trim
+                           (substring new-mirror
+                                      (prisma-model-start node)
+                                      (prisma-model-end node)))))
+                (or (string-empty-p txt)
+                    (cl-loop
+                     for j from 0 below n
+                     for vj = (aref matches j)
+                     thereis
+                     (and vj
+                          (< vj (length mirror-texts))
+                          (string-search txt
+                                         (aref mirror-texts vj)))))))))))
 
 (defun prisma--patch-in-place
     (source-text render-map matches new-children new-mirror
@@ -466,7 +460,11 @@ unchanged nodes.  Return the assembled source string."
                             "\n\n"))
                       "\n\n")))
               (push sep result-parts)))
-        (apply #'concat (nreverse result-parts))))))
+        ;; The parts lost their trailing newlines; the source keeps its own.
+        (concat (apply #'concat (nreverse result-parts))
+                (if (and source-text (string-match "\n+\\'" source-text))
+                    (match-string 0 source-text)
+                  ""))))))
 
 ;;;; Cursor position mapping
 

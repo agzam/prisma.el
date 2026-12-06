@@ -3,19 +3,17 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;;; Commentary:
-;;  Tests for Org parser and Org<->Markdown round-trips.
+;;  Tests for the Org parser and renderer.  Properties check generated
+;;  documents and text; examples pin the syntax and each bug they found.
 ;;
 ;;; Code:
 
 (require 'buttercup)
+(require 'test-check)
 (require 'prisma)
 (require 'prisma-model)
 (require 'prisma-org)
-
-(defun prisma-test-org-parse-type (text)
-  "Parse Org TEXT, return types of top-level children."
-  (let ((ast (prisma-parse 'org text)))
-    (mapcar #'prisma-model-type (prisma-model-children ast))))
+(require 'prisma-test-gen)
 
 (defun prisma-test-org->md (org)
   "Parse ORG text, render to Markdown."
@@ -25,214 +23,104 @@
   "Parse ORG, render back to Org."
   (prisma-render 'org (prisma-parse 'org org)))
 
-(describe "Org parser"
+(defun prisma-test-org-types (org)
+  "Return the types of the top-level nodes of ORG."
+  (mapcar #'prisma-model-type (prisma-model-children (prisma-parse 'org org))))
 
-  (describe "headings"
-    (it "parses level 1"
-      (let* ((ast (prisma-parse 'org "* Hello\n"))
-             (h (car (prisma-model-children ast))))
-        (expect (prisma-model-type h) :to-equal 'heading)
-        (expect (prisma-model-prop h :level) :to-equal 1)
-        (expect (prisma-model-prop
-                 (car (prisma-model-children h)) :value)
-                :to-equal "Hello")))
-    (it "parses level 3"
-      (let* ((ast (prisma-parse 'org "*** Deep\n"))
-             (h (car (prisma-model-children ast))))
-        (expect (prisma-model-prop h :level) :to-equal 3)))
-    (it "parses heading with inline markup"
-      (let* ((ast (prisma-parse 'org "* A *bold* heading\n"))
-             (h (car (prisma-model-children ast)))
-             (children (prisma-model-children h)))
-        (expect (length children) :to-be-greater-than 1)
-        (expect (cl-some (lambda (c) (eq (prisma-model-type c) 'strong))
-                         children)
-                :to-be-truthy))))
+(defconst prisma-test-org-code-body
+  (gen/fmap (lambda (lines)
+              (mapconcat (lambda (pieces) (concat (apply #'concat pieces) "\n")) lines ""))
+            (gen/vector (gen/list (gen/elements [" " "\t" "," "*" "#" "+" "#+" "a" "-"]))
+                        0 5))
+  "Generator of code block bodies whose lines mix commas, stars and #+.")
 
-  (describe "paragraphs"
-    (it "parses plain text as paragraph"
-      (let* ((ast (prisma-parse 'org "Just some text.\n"))
-             (p (car (prisma-model-children ast))))
-        (expect (prisma-model-type p) :to-equal 'paragraph)))
-    (it "parses inline emphasis in paragraphs"
-      (let* ((ast (prisma-parse 'org "Some *bold* and /italic/ text.\n"))
-             (p (car (prisma-model-children ast)))
-             (children (prisma-model-children p))
-             (types (mapcar #'prisma-model-type children)))
-        (expect (member 'strong types) :to-be-truthy)
-        (expect (member 'emphasis types) :to-be-truthy))))
+(describe "Org syntax"
 
-  (describe "inline elements"
-    (it "parses bold"
-      (let* ((ast (prisma-parse 'org "*bold*\n"))
-             (p (car (prisma-model-children ast)))
-             (bold (car (prisma-model-children p))))
-        (expect (prisma-model-type bold) :to-equal 'strong)))
-    (it "parses italic"
-      (let* ((ast (prisma-parse 'org "/italic/\n"))
-             (p (car (prisma-model-children ast)))
-             (em (car (prisma-model-children p))))
-        (expect (prisma-model-type em) :to-equal 'emphasis)))
-    (it "parses inline code"
-      (let* ((ast (prisma-parse 'org "~code~\n"))
-             (p (car (prisma-model-children ast)))
-             (c (car (prisma-model-children p))))
-        (expect (prisma-model-type c) :to-equal 'code)
-        (expect (prisma-model-prop c :value) :to-equal "code")))
-    (it "parses verbatim"
-      (let* ((ast (prisma-parse 'org "=verb=\n"))
-             (p (car (prisma-model-children ast)))
-             (v (car (prisma-model-children p))))
-        (expect (prisma-model-type v) :to-equal 'verbatim)
-        (expect (prisma-model-prop v :value) :to-equal "verb")))
-    (it "parses strikethrough"
-      (let* ((ast (prisma-parse 'org "+struck+\n"))
-             (p (car (prisma-model-children ast)))
-             (s (car (prisma-model-children p))))
-        (expect (prisma-model-type s) :to-equal 'strike)))
-    (it "parses bracket link with description"
-      (let* ((ast (prisma-parse 'org "[[http://ex.com][click]]\n"))
-             (p (car (prisma-model-children ast)))
-             (link (car (prisma-model-children p))))
-        (expect (prisma-model-type link) :to-equal 'link)
-        (expect (prisma-model-prop link :url) :to-equal "http://ex.com")
-        (expect (prisma-model-prop
-                 (car (prisma-model-children link)) :value)
-                :to-equal "click")))
-    (it "does not hang on URLs with slashes"
-      (let* ((ast (prisma-parse 'org "Visit http://example.com/foo/bar now.\n"))
-             (p (car (prisma-model-children ast)))
-             (types (mapcar #'prisma-model-type
-                            (prisma-model-children p))))
-        ;; Should parse without hanging; slashes in URL are not italic
-        (expect (member 'text types) :to-be-truthy)
-        (expect (member 'emphasis types) :not :to-be-truthy)))
-    (it "does not hang on unmatched markup chars"
-      (let* ((ast (prisma-parse 'org "a/b and c*d end.\n"))
-             (p (car (prisma-model-children ast))))
-        ;; Should parse without hanging
-        (expect (prisma-model-type p) :to-equal 'paragraph)))
-    (it "parses bracket link without description"
-      (let* ((ast (prisma-parse 'org "[[http://ex.com]]\n"))
-             (p (car (prisma-model-children ast)))
-             (link (car (prisma-model-children p))))
-        (expect (prisma-model-type link) :to-equal 'link)
-        (expect (prisma-model-prop link :url) :to-equal "http://ex.com")
-        (expect (prisma-model-children link) :to-equal nil))))
+  (dolist (row prisma-test-syntax)
+    (let ((org (nth 1 row))
+          (md (nth 2 row)))
+      (it (format "writes the Markdown of: %s" (car row))
+        (expect (prisma-test-org->md org) :to-equal md))))
 
-  (describe "code blocks"
-    (it "parses src blocks"
-      (let* ((text "#+begin_src elisp\n(+ 1 2)\n#+end_src\n")
-             (ast (prisma-parse 'org text))
-             (cb (car (prisma-model-children ast))))
-        (expect (prisma-model-type cb) :to-equal 'code-block)
-        (expect (prisma-model-prop cb :language) :to-equal "elisp")
-        (expect (prisma-model-prop cb :body) :to-match "(\\+ 1 2)")))
-    (it "parses src block without language"
-      (let* ((text "#+begin_src\nsome code\n#+end_src\n")
-             (ast (prisma-parse 'org text))
-             (cb (car (prisma-model-children ast))))
-        (expect (prisma-model-type cb) :to-equal 'code-block)
-        (expect (prisma-model-prop cb :language) :to-be nil))))
+  (it "writes verbatim as Markdown code"
+    (expect (prisma-test-org->md "=verb=") :to-equal "`verb`"))
 
-  (describe "lists"
-    (it "parses unordered list"
-      (let* ((ast (prisma-parse 'org "- one\n- two\n"))
-             (lst (car (prisma-model-children ast))))
-        (expect (prisma-model-type lst) :to-equal 'list)
-        (expect (prisma-model-prop lst :ordered) :to-be nil)
-        (expect (length (prisma-model-children lst)) :to-equal 2)))
-    (it "parses ordered list"
-      (let* ((ast (prisma-parse 'org "1. first\n2. second\n"))
-             (lst (car (prisma-model-children ast))))
-        (expect (prisma-model-type lst) :to-equal 'list)
-        (expect (prisma-model-prop lst :ordered) :to-be-truthy)))
-    (it "parses checkbox items"
-      (let* ((ast (prisma-parse 'org "- [X] done\n- [ ] todo\n"))
-             (lst (car (prisma-model-children ast)))
-             (items (prisma-model-children lst)))
-        (expect (prisma-model-prop (car items) :checkbox)
-                :to-equal 'checked)
-        (expect (prisma-model-prop (cadr items) :checkbox)
-                :to-equal 'unchecked))))
+  (it "writes one Markdown separator row for a table with many hlines, or none"
+    (expect (prisma-test-org->md "| A | B |\n|---+---|\n| 1 | 2 |\n|---+---|\n| 3 | 4 |\n")
+            :to-equal "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |")
+    (expect (prisma-test-org->md "| A | B |\n| 1 | 2 |\n")
+            :to-equal "| A | B |\n|---|---|\n| 1 | 2 |"))
 
-  (describe "block elements"
-    (it "parses blockquotes"
-      (let* ((text "#+begin_quote\nquoted text\n#+end_quote\n")
-             (ast (prisma-parse 'org text))
-             (bq (car (prisma-model-children ast))))
-        (expect (prisma-model-type bq) :to-equal 'blockquote)))
-    (it "parses horizontal rules"
-      (let* ((ast (prisma-parse 'org "-----\n"))
-             (hr (car (prisma-model-children ast))))
-        (expect (prisma-model-type hr) :to-equal 'horiz-rule)))
-    (it "identifies block types correctly"
-      (expect (prisma-test-org-parse-type
-               "* Heading\n\nParagraph.\n\n-----\n")
-              :to-equal '(heading paragraph horiz-rule))))
+  (it "reads an hline with | joiners"
+    (expect (mapcar #'prisma-model-type
+                    (prisma-model-children
+                     (car (prisma-model-children
+                           (prisma-parse 'org "| A | B |\n|---|---|\n| 1 | 2 |\n")))))
+            :to-equal '(table-row table-separator table-row))))
 
-  (describe "multi-block document"
-    (it "parses a complete document"
-      (let* ((text (concat "* Title\n\n"
-                           "A paragraph with *bold* and /italic/.\n\n"
-                           "- item 1\n- item 2\n\n"
-                           "#+begin_src python\nprint('hello')\n#+end_src\n\n"
-                           "[[http://example.com][link]]\n"))
-             (ast (prisma-parse 'org text))
-             (types (mapcar #'prisma-model-type
-                            (prisma-model-children ast))))
-        (expect (member 'heading types) :to-be-truthy)
-        (expect (member 'paragraph types) :to-be-truthy)
-        (expect (member 'list types) :to-be-truthy)
-        (expect (member 'code-block types) :to-be-truthy)))))
+(describe "Org documents"
 
-(describe "Org -> Markdown conversion"
-  (it "converts headings"
-    (expect (prisma-test-org->md "* Title\n")
-            :to-equal "# Title"))
-  (it "converts bold"
-    (expect (prisma-test-org->md "*bold*\n")
-            :to-equal "**bold**"))
-  (it "converts italic"
-    (expect (prisma-test-org->md "/italic/\n")
-            :to-equal "*italic*"))
-  (it "converts inline code"
-    (expect (prisma-test-org->md "~code~\n")
-            :to-equal "`code`"))
-  (it "converts links"
-    (expect (prisma-test-org->md "[[http://ex.com][click]]\n")
-            :to-equal "[click](http://ex.com)"))
-  (it "converts code blocks"
-    (let ((result (prisma-test-org->md
-                   "#+begin_src elisp\n(+ 1 2)\n#+end_src\n")))
-      (expect result :to-match "^```elisp")
-      (expect result :to-match "(\\+ 1 2)")
-      (expect result :to-match "```$")))
-  (it "converts lists"
-    (let ((result (prisma-test-org->md "- one\n- two\n")))
-      (expect result :to-match "^- one")
-      (expect result :to-match "- two")))
-  (it "converts horizontal rule"
-    (expect (prisma-test-org->md "-----\n") :to-equal "---")))
+  (it "read back as the documents they were written from"
+    (tc/checking "org document" (:num-tests 200 :seed 42)
+        [doc prisma-test-gen-document]
+      (expect (prisma-test-gen-shape (prisma-parse 'org (prisma-render 'org doc)) t)
+              :to-equal (prisma-test-gen-shape doc t))))
 
-(describe "Org round-trip"
-  (it "round-trips headings"
-    (expect (prisma-test-org-roundtrip "* Hello\n")
-            :to-equal "* Hello"))
-  (it "round-trips bold"
-    (expect (prisma-test-org-roundtrip "*bold*\n")
-            :to-equal "*bold*"))
-  (it "round-trips inline code"
-    (expect (prisma-test-org-roundtrip "~code~\n")
-            :to-equal "~code~"))
-  (it "round-trips links"
-    (expect (prisma-test-org-roundtrip "[[http://ex.com][click]]\n")
-            :to-equal "[[http://ex.com][click]]"))
-  (it "round-trips horizontal rule"
-    (expect (prisma-test-org-roundtrip "-----\n")
-            :to-equal "-----")))
+  (it "keep the paragraphs of a quote apart"
+    (let ((org "#+begin_quote\na\n\nb\n#+end_quote"))
+      (expect (mapcar #'prisma-model-type
+                      (prisma-model-children
+                       (car (prisma-model-children (prisma-parse 'org org)))))
+              :to-equal '(paragraph paragraph))
+      (expect (prisma-test-org-roundtrip org) :to-equal org)
+      (expect (prisma-test-org->md org) :to-equal "> a\n>\n> b")))
+
+  (it "keep a quote inside a quote"
+    (let ((org "#+begin_quote\n#+begin_quote\nx\n#+end_quote\n#+end_quote"))
+      (expect (prisma-test-org-types org) :to-equal '(blockquote))
+      (expect (prisma-test-org-roundtrip org) :to-equal org)))
+
+  (it "write an empty code block without a blank line"
+    (expect (prisma-test-org->md "#+begin_src elisp\n#+end_src\n")
+            :to-equal "```elisp\n```")
+    (expect (prisma-test-org-roundtrip "#+begin_src elisp\n#+end_src\n")
+            :to-equal "#+begin_src elisp\n#+end_src")))
+
+(describe "Org text of any shape"
+
+  (it "parses without an error and settles after one render"
+    (tc/checking "org text" (:num-tests 300 :seed 42)
+        [text prisma-test-gen-noise]
+      (let* ((children (prisma-model-children (prisma-parse 'org text)))
+             (once (prisma-test-org-roundtrip text)))
+        (dolist (child children)
+          (expect (<= 0 (prisma-model-start child) (prisma-model-end child) (length text))
+                  :to-be-truthy))
+        (expect (prisma-test-org-roundtrip once) :to-equal once))))
+
+  (it "reads a block it has no node for, or a stray end line, as a paragraph"
+    (expect (prisma-test-org-roundtrip "#+begin_example\nx\n#+end_example\n")
+            :to-equal "#+begin_example\nx\n#+end_example")
+    (expect (prisma-test-org-types "#+end_src\n") :to-equal '(paragraph)))
+
+  (it "reads the text after the last pipe of a row as a cell"
+    (expect (prisma-test-org-roundtrip "| a | b") :to-equal "| a | b |")
+    (expect (prisma-test-org-roundtrip "|") :to-equal "|   |"))
+
+  (it "writes a pipe in a cell escaped"
+    (expect (prisma-test-org-roundtrip "| a \\| b |") :to-equal "| a \\| b |")))
+
+(describe "Org tables"
+
+  (it "line up their rows"
+    (tc/checking "org table" (:num-tests 200 :seed 42)
+        [table prisma-test-gen-table]
+      (let ((lines (split-string (prisma-render 'org (prisma-model-document :children (list table)))
+                                 "\n")))
+        (expect (length (seq-uniq (mapcar #'string-width lines))) :to-equal 1)))))
 
 (describe "Org code-block escaping"
+
   (it "puts a comma before body lines Org would read as markup"
     (let ((ast (prisma-model-document
                 :children (list (prisma-model-code-block
@@ -250,85 +138,17 @@
       (expect (prisma-model-prop cb :body)
               :to-equal "* x\n  #+end_src\n,* y\n#c\nplain\n")))
 
-  (it "round-trips an escaped block unchanged"
-    (let ((org (concat "#+begin_src org\n,* TODO x\n,#+begin_src elisp\n"
-                       "(foo)\n,#+end_src\n#+end_src")))
-      (expect (prisma-test-org-roundtrip org) :to-equal org)))
-
-  (it "keeps an escaped inner #+end_src inside the block"
-    (let* ((ast (prisma-parse
-                 'org
-                 (concat "#+begin_src org\n,#+begin_src elisp\n(foo)\n"
-                         ",#+end_src\n#+end_src\n\nAfter\n")))
-           (children (prisma-model-children ast)))
-      (expect (mapcar #'prisma-model-type children)
-              :to-equal '(code-block paragraph))
-      (expect (prisma-model-prop (car children) :body)
-              :to-equal "#+begin_src elisp\n(foo)\n#+end_src\n")))
-
-  (it "writes the Markdown fence without the commas"
-    (expect (prisma-test-org->md
-             "#+begin_src org\n,* TODO x\n,#+end_src\n#+end_src\n")
-            :to-equal "```org\n* TODO x\n#+end_src\n```"))
-
   (it "escapes and unescapes as org-src does"
     (require 'org-src)
-    (let ((body (concat "* a\n** b\n#+c\n  * d\n\t#+e\n,* f\n,,#+g\n"
-                        "#h\n,i\n*\n#+\na * b\n")))
-      (expect (prisma-org--escape-code body)
-              :to-equal (org-escape-code-in-string body))
-      (expect (prisma-org--unescape-code body)
-              :to-equal (org-unescape-code-in-string body))
-      (expect (prisma-org--unescape-code (prisma-org--escape-code body))
-              :to-equal body))))
-
-(describe "Org parser - tables"
-  (it "parses pipe tables as structured table nodes"
-    (let* ((ast (prisma-parse 'org "| A | B |\n|---|---|\n| 1 | 2 |\n"))
-           (tbl (car (prisma-model-children ast))))
-      (expect (prisma-model-type tbl) :to-equal 'table)
-      (expect (mapcar #'prisma-model-type
-                      (prisma-model-children tbl))
-              :to-equal '(table-row table-separator table-row))))
-
-  (it "extracts header cells as text"
-    (let* ((ast (prisma-parse 'org "| Alpha | Bravo |\n|---+---|\n| 1 | 2 |\n"))
-           (tbl (car (prisma-model-children ast)))
-           (header (car (prisma-model-children tbl))))
-      (expect (mapcar
-               (lambda (cell)
-                 (mapconcat (lambda (c)
-                              (or (prisma-model-prop c :value) ""))
-                            (prisma-model-children cell) ""))
-               (prisma-model-children header))
-              :to-equal '("Alpha" "Bravo"))))
-
-  (it "parses inline markup inside cells"
-    (let* ((ast (prisma-parse 'org "| *bold* | /italic/ |\n|---+---|\n"))
-           (tbl (car (prisma-model-children ast)))
-           (cell-types
-            (mapcar
-             (lambda (cell)
-               (mapcar #'prisma-model-type
-                       (prisma-model-children cell)))
-             (prisma-model-children
-              (car (prisma-model-children tbl))))))
-      (expect cell-types :to-equal '((strong) (emphasis)))))
-
-  (it "detects hlines with + joiners"
-    (let* ((ast (prisma-parse 'org "| A | B |\n|---+---|\n| 1 | 2 |\n"))
-           (tbl (car (prisma-model-children ast))))
-      (expect (mapcar #'prisma-model-type
-                      (prisma-model-children tbl))
-              :to-equal '(table-row table-separator table-row))))
-
-  (it "table followed by paragraph keeps both as separate blocks"
-    (let* ((ast (prisma-parse 'org "| A |\n|---|\n| 1 |\n\nAfter.\n"))
-           (types (mapcar #'prisma-model-type
-                          (prisma-model-children ast))))
-      (expect types :to-equal '(table paragraph)))))
-
-
+    (tc/checking "org escaping" (:num-tests 300 :seed 42)
+        [body prisma-test-org-code-body]
+      (expect (prisma-org--escape-code body) :to-equal (org-escape-code-in-string body))
+      (expect (prisma-org--unescape-code body) :to-equal (org-unescape-code-in-string body))
+      (expect (prisma-org--unescape-code (prisma-org--escape-code body)) :to-equal body))))
 
 (provide 'prisma-org-tests)
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:
 ;;; prisma-org-tests.el ends here

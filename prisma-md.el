@@ -55,6 +55,10 @@ Returns AST with 0-based string positions (matching TEXT indices)."
   (prisma-md--ensure-grammars)
   (with-temp-buffer
     (insert text)
+    ;; tree-sitter-markdown misreads a block that ends the input without a
+    ;; newline: a closing fence stays open, a thematic break becomes text.
+    (unless (string-suffix-p "\n" text)
+      (insert "\n"))
     (let* ((block-parser (treesit-parser-create 'markdown))
            (inline-parser (treesit-parser-create 'markdown-inline))
            (block-root (treesit-parser-root-node block-parser))
@@ -66,38 +70,38 @@ Returns AST with 0-based string positions (matching TEXT indices)."
       ;; prisma-md--shift-positions before returning.
       (let* ((nul-text (concat "\0" buf-text))
              (ast (prisma-model-document
-                   :start 1 :end (1+ (length buf-text))
+                   :start 1 :end (1+ (length text))
                    :source-format 'markdown
                    :children (prisma-md--process-block-children
                               block-root inline-root
                               nul-text))))
-        (prisma-md--shift-positions ast -1)))))
+        (prisma-md--shift-positions ast -1 (length text))))))
 
 ;;;; Position normalization
 
-(defun prisma-md--shift-positions (node offset)
-  "Shift all :start/:end positions in NODE tree by OFFSET."
+(defun prisma-md--shift-positions (node offset limit)
+  "Shift all :start/:end positions in NODE tree by OFFSET, capped at LIMIT."
   (let ((start (prisma-model-start node))
         (end (prisma-model-end node))
         (children (prisma-model-children node))
         (props (prisma-model-props node)))
     (list :type (prisma-model-type node)
-          :start (when start (+ start offset))
-          :end (when end (+ end offset))
+          :start (when start (min limit (+ start offset)))
+          :end (when end (min limit (+ end offset)))
           :source-format (prisma-model-source-format node)
           :children (mapcar (lambda (c)
-                              (prisma-md--shift-positions c offset))
+                              (prisma-md--shift-positions c offset limit))
                             children)
-          :props (prisma-md--shift-props props offset))))
+          :props (prisma-md--shift-props props offset limit))))
 
-(defun prisma-md--shift-props (props offset)
-  "Shift any node-valued entries in PROPS by OFFSET."
+(defun prisma-md--shift-props (props offset limit)
+  "Shift any node-valued entries in PROPS by OFFSET, capped at LIMIT."
   (when props
     (let (result)
       (cl-loop for (k v) on props by #'cddr
                do (push k result)
                   (push (if (prisma-model-node-p v)
-                            (prisma-md--shift-positions v offset)
+                            (prisma-md--shift-positions v offset limit)
                           v)
                         result))
       (nreverse result))))
@@ -105,10 +109,11 @@ Returns AST with 0-based string positions (matching TEXT indices)."
 ;;;; Block-level processing
 
 (defun prisma-md--content-node-p (type)
-  "Return non-nil if TYPE is a content block node type."
-  (member type '("section" "atx_heading" "paragraph" "list" "list_item"
-                 "fenced_code_block" "block_quote" "thematic_break"
-                 "pipe_table")))
+  "Return non-nil if TYPE is a content block node type.
+Front matter, YAML or TOML, is content too: it passes through verbatim."
+  (member type '("section" "atx_heading" "setext_heading" "paragraph" "list"
+                 "list_item" "fenced_code_block" "block_quote" "thematic_break"
+                 "pipe_table" "minus_metadata" "plus_metadata")))
 
 (defun prisma-md--process-block-children (parent inline-root text)
   "Process named children of PARENT, unwrapping sections transparently.
@@ -136,6 +141,12 @@ INLINE-ROOT is the inline tree-sitter root; TEXT is the source string."
     (pcase type
       ("atx_heading"
        (prisma-md--process-heading node inline-root text))
+      ("setext_heading"
+       (prisma-model-heading
+        :level (if (prisma-ts-child-by-type node "setext_h1_underline") 1 2)
+        :children (when-let* ((para (prisma-ts-child-by-type node "paragraph")))
+                    (prisma-md--inline-children para inline-root text))
+        :start start :end end :source-format 'markdown))
       ("paragraph"
        (prisma-md--process-paragraph node inline-root text))
       ("list"
@@ -235,15 +246,10 @@ INLINE-ROOT and TEXT are forwarded to inline parsing."
          (raw-body (if content-node
                        (treesit-node-text content-node t)
                      ""))
-         ;; Some tree-sitter-markdown versions include the closing
-         ;; fence in the content node. Strip it if present.
-         (body (let ((stripped (replace-regexp-in-string
-                                "\n?[`~]\\{3,\\}\\s-*\\'" "" raw-body)))
-                 ;; Ensure body ends with \n if non-empty
-                 (if (and (not (string-empty-p stripped))
-                          (not (string-suffix-p "\n" stripped)))
-                     (concat stripped "\n")
-                   stripped))))
+         (body (if (or (string-empty-p raw-body)
+                       (string-suffix-p "\n" raw-body))
+                   raw-body
+                 (concat raw-body "\n"))))
     (prisma-model-code-block
      :language language :body body
      :start start :end end :source-format 'markdown)))
@@ -339,15 +345,24 @@ logical cell content; the renderer re-escapes on emit."
      :start start :end end :source-format 'markdown)))
 
 (defun prisma-md--unescape-cell-pipes (node)
-  "Replace `\\|' with `|' in any `text' NODE value (returning NODE)."
-  (if (eq (prisma-model-type node) 'text)
-      (let ((v (prisma-model-prop node :value)))
-        (if (and v (string-match-p "\\\\|" v))
-            (plist-put (copy-sequence node) :props
-                       (list :value (replace-regexp-in-string
-                                     "\\\\|" "|" v)))
-          node))
-    node))
+  "Replace `\\|' with `|' in any `text' NODE value (returning NODE).
+An escaped pipe the inline grammar parsed apart becomes a text node."
+  (pcase (prisma-model-type node)
+    ('text
+     (let ((v (prisma-model-prop node :value)))
+       (if (and v (string-match-p "\\\\|" v))
+           (plist-put (copy-sequence node) :props
+                      (list :value (replace-regexp-in-string
+                                    "\\\\|" "|" v)))
+         node)))
+    ('passthrough
+     (if (equal (prisma-model-prop node :text) "\\|")
+         (prisma-model-text :value "|"
+                            :start (prisma-model-start node)
+                            :end (prisma-model-end node)
+                            :source-format 'markdown)
+       node))
+    (_ node)))
 
 (defun prisma-md--render-cell-child (child)
   "Render CHILD inside a table cell with appropriate pipe escaping.
@@ -384,12 +399,32 @@ Uses INLINE-ROOT to find structural inline elements, filling gaps with
 text nodes drawn from TEXT."
   (let* ((start (treesit-node-start inline-node))
          (end (treesit-node-end inline-node))
-         (nodes (prisma-ts-nodes-in-range inline-root start end)))
-    (prisma-md--fill-text-gaps nodes start end text)))
+         (nodes (prisma-ts-nodes-in-range inline-root start end))
+         (holes (mapcar (lambda (c)
+                          (cons (treesit-node-start c) (treesit-node-end c)))
+                        (prisma-ts-children-by-type
+                         inline-node "block_continuation"))))
+    (prisma-md--fill-text-gaps nodes start end text holes)))
 
-(defun prisma-md--fill-text-gaps (nodes start end text)
+(defun prisma-md--slice (text start end holes)
+  "Return TEXT from START to END without the characters in HOLES.
+HOLES lists (START . END) ranges in ascending order, such as the \"> \"
+that opens each continuation line of a quoted paragraph."
+  (let ((bounds (append (list start)
+                        (seq-mapcat (lambda (hole)
+                                      (when (and (< (car hole) end)
+                                                 (< start (cdr hole)))
+                                        (list (max start (car hole))
+                                              (min end (cdr hole)))))
+                                    holes)
+                        (list end))))
+    (mapconcat (pcase-lambda (`(,from ,to)) (substring text from to))
+               (seq-partition bounds 2) "")))
+
+(defun prisma-md--fill-text-gaps (nodes start end text &optional holes)
   "Build inline children list, creating text nodes for gaps between NODES.
-START and END bound the source byte range to fill; TEXT supplies bytes."
+START and END bound the source byte range to fill; TEXT supplies bytes.
+Text in HOLES, block continuation markers, stays out of the values."
   (let ((result nil)
         (pos start)
         (sorted (sort (copy-sequence nodes)
@@ -401,40 +436,42 @@ START and END bound the source byte range to fill; TEXT supplies bytes."
             (ne (treesit-node-end node)))
         (when (< pos ns)
           (push (prisma-model-text
-                 :value (substring text pos ns)
+                 :value (prisma-md--slice text pos ns holes)
                  :start pos :end ns :source-format 'markdown)
                 result))
-        (push (prisma-md--process-inline-node node text) result)
+        (push (prisma-md--process-inline-node node text holes) result)
         (setq pos ne)))
     (when (< pos end)
       (push (prisma-model-text
-             :value (substring text pos end)
+             :value (prisma-md--slice text pos end holes)
              :start pos :end end :source-format 'markdown)
             result))
     (nreverse result)))
 
-(defun prisma-md--process-inline-node (node text)
+(defun prisma-md--process-inline-node (node text &optional holes)
   "Convert an inline treesit NODE to a model node.
-TEXT supplies bytes for nodes that extract value from their byte range."
+TEXT supplies bytes for nodes that extract value from their byte range;
+values leave out the characters in HOLES."
   (let ((type (treesit-node-type node))
         (start (treesit-node-start node))
         (end (treesit-node-end node)))
     (pcase type
       ("strong_emphasis"
-       (prisma-md--process-emphasis node text 'strong))
+       (prisma-md--process-emphasis node text 'strong holes))
       ("emphasis"
-       (prisma-md--process-emphasis node text 'emphasis))
+       (prisma-md--process-emphasis node text 'emphasis holes))
       ("code_span"
        (let* ((range (prisma-ts-content-range node "code_span_delimiter"))
               (value (if range
-                        (substring text (car range) (cdr range))
-                      "")))
+                         (prisma-md--slice text (car range) (cdr range) holes)
+                       "")))
          (prisma-model-code
           :value value :start start :end end :source-format 'markdown)))
       ("inline_link"
        (let* ((lt (prisma-ts-child-by-type node "link_text"))
               (ld (prisma-ts-child-by-type node "link_destination"))
-              (desc (when lt (treesit-node-text lt t)))
+              (desc (when lt (prisma-md--slice text (treesit-node-start lt)
+                                               (treesit-node-end lt) holes)))
               (url (when ld (treesit-node-text ld t)))
               (children (when desc
                           (list (prisma-model-text
@@ -448,30 +485,57 @@ TEXT supplies bytes for nodes that extract value from their byte range."
       ("image"
        (let* ((desc (prisma-ts-child-by-type node "image_description"))
               (dest (prisma-ts-child-by-type node "link_destination"))
-              (alt (when desc (treesit-node-text desc t)))
+              (alt (when desc (prisma-md--slice text (treesit-node-start desc)
+                                                (treesit-node-end desc) holes)))
               (url (when dest (treesit-node-text dest t))))
          (prisma-model-image
           :url url :alt alt
           :start start :end end :source-format 'markdown)))
       ("strikethrough"
-       (let* ((cs (+ start 2))
-              (ce (- end 2))
-              (inner-text (substring text cs ce))
-              (children (list (prisma-model-text
-                               :value inner-text
-                               :start cs :end ce
-                               :source-format 'markdown))))
-         (prisma-model-strike
-          :children children
+       (if (prisma-md--flanked-p node text)
+           (prisma-model-strike
+            :children (prisma-md--strike-children node text holes)
+            :start start :end end :source-format 'markdown)
+         (prisma-model-text
+          :value (prisma-md--slice text start end holes)
           :start start :end end :source-format 'markdown)))
       (_
        (prisma-model-passthrough
-        :text (substring text start end)
+        :text (prisma-md--slice text start end holes)
         :start start :end end :source-format 'markdown)))))
 
-(defun prisma-md--process-emphasis (node text kind)
+(defun prisma-md--flanked-p (node text)
+  "Return nil when space opens or closes the content of NODE in TEXT.
+tree-sitter-markdown takes ~a ~ for a strikethrough, GFM does not."
+  (if-let* ((range (prisma-ts-content-range node "emphasis_delimiter")))
+      (and (< (car range) (cdr range))
+           (not (memq (aref text (car range)) '(?\s ?\t ?\n)))
+           (not (memq (aref text (1- (cdr range))) '(?\s ?\t ?\n))))
+    t))
+
+(defun prisma-md--strike-children (node text holes)
+  "Return the inline children of a strikethrough NODE.
+The grammar reads ~~x~~ as one strikethrough inside another and ~x~ as
+one; both give the children of x.  TEXT and HOLES as in
+`prisma-md--fill-text-gaps'."
+  (let* ((range (prisma-ts-content-range node "emphasis_delimiter"))
+         (cs (if range (car range) (treesit-node-start node)))
+         (ce (if range (cdr range) (treesit-node-end node)))
+         (nested (seq-remove (lambda (c)
+                               (string= (treesit-node-type c) "emphasis_delimiter"))
+                             (treesit-node-children node)))
+         (inner (car nested)))
+    (if (and inner (null (cdr nested))
+             (string= (treesit-node-type inner) "strikethrough")
+             (= (treesit-node-start inner) cs)
+             (= (treesit-node-end inner) ce))
+        (prisma-md--strike-children inner text holes)
+      (prisma-md--fill-text-gaps nested cs ce text holes))))
+
+(defun prisma-md--process-emphasis (node text kind &optional holes)
   "Process strong_emphasis or emphasis NODE into KIND model node.
-KIND is `strong' or `emphasis'.  TEXT supplies inline source bytes."
+KIND is `strong' or `emphasis'.  TEXT supplies inline source bytes;
+values leave out the characters in HOLES."
   (let* ((start (treesit-node-start node))
          (end (treesit-node-end node))
          (range (prisma-ts-content-range node "emphasis_delimiter"))
@@ -481,7 +545,7 @@ KIND is `strong' or `emphasis'.  TEXT supplies inline source bytes."
                   (lambda (c)
                     (string= (treesit-node-type c) "emphasis_delimiter"))
                   (treesit-node-children node)))
-         (children (prisma-md--fill-text-gaps nested cs ce text)))
+         (children (prisma-md--fill-text-gaps nested cs ce text holes)))
     (prisma-model-node kind
                        :children children
                        :start start :end end
@@ -519,24 +583,34 @@ KIND is `strong' or `emphasis'.  TEXT supplies inline source bytes."
        (format "![%s](%s)" alt url)))
     ('linebreak "  \n")
     ('code-block
-     (let ((lang (or (prisma-model-prop node :language) ""))
-           (body (or (prisma-model-prop node :body) "")))
-       (concat "```" lang "\n" body
-               (if (string-suffix-p "\n" body) "" "\n")
-               "```")))
+     (let* ((lang (or (prisma-model-prop node :language) ""))
+            (body (or (prisma-model-prop node :body) ""))
+            (fence (prisma-md--fence body)))
+       (concat fence lang "\n" body
+               (if (or (string-empty-p body) (string-suffix-p "\n" body)) "" "\n")
+               fence)))
     ('list (prisma-md--render-list node))
     ('list-item (prisma-md--render-list-item node))
     ('table (prisma-md--render-table node))
     ('blockquote
-     (let ((inner (mapconcat #'prisma-md--render-node
-                             (prisma-model-children node) "\n")))
-       (mapconcat (lambda (line) (concat "> " line))
-                  (split-string inner "\n") "\n")))
+     (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
+                (split-string (prisma-md--render-blocks (prisma-model-children node))
+                              "\n")
+                "\n"))
     ('horiz-rule "---")
     ('passthrough
      (string-trim-right (or (prisma-model-prop node :text) "") "\n"))
     (_ (or (prisma-model-prop node :text)
            (prisma-md--render-children node)))))
+
+(defun prisma-md--fence (body)
+  "Return a backtick fence longer than any backtick run in BODY.
+tree-sitter-markdown closes a fence at a long enough run anywhere in a
+line, not only at the start as CommonMark does."
+  (make-string (seq-reduce (lambda (n run) (max n (1+ (length run))))
+                           (split-string body "[^`]+" t)
+                           3)
+               ?`))
 
 (defun prisma-md--render-blocks (nodes)
   "Render block-level NODES with proper inter-block spacing."

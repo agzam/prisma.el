@@ -55,14 +55,16 @@ inserted, or deleted.  Return a plist:
                       (push (list i j :unchanged) matches)
                       (setq min-j (1+ j))
                       (cl-return)))))
-    ;; Pass 2: type-only matches for remaining nodes (modified)
+    ;; Pass 2: type-only matches for remaining nodes (modified).  Equal
+    ;; content left over from pass 1 moved; it is deleted and inserted.
     (let ((min-j 0))
       (dotimes (i len1)
         (unless (aref used1 i)
           (let ((type1 (prisma-model-type (aref vec1 i))))
             (cl-loop for j from min-j below len2
                      when (and (not (aref used2 j))
-                               (eq type1 (prisma-model-type (aref vec2 j))))
+                               (eq type1 (prisma-model-type (aref vec2 j)))
+                               (not (string= (aref hashes1 i) (aref hashes2 j))))
                      do (aset used1 i t)
                         (aset used2 j t)
                         (push (list i j :modified) matches)
