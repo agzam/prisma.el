@@ -134,6 +134,25 @@ INLINE-ROOT is the inline tree-sitter root.  TEXT is the buffer text
 
 (defun prisma-md--process-block (node inline-root text)
   "Convert a block-level treesit NODE to a model node.
+INLINE-ROOT is the inline tree-sitter root; TEXT is the source string.
+The model node ends before the newlines that tree-sitter counts as its own."
+  (when-let* ((block (prisma-md--block-node node inline-root text)))
+    (prisma-model-node (prisma-model-type block)
+                       :start (prisma-model-start block)
+                       :end (prisma-md--trim-end text (prisma-model-start block)
+                                                 (prisma-model-end block))
+                       :source-format 'markdown
+                       :children (prisma-model-children block)
+                       :props (prisma-model-props block))))
+
+(defun prisma-md--trim-end (text start end)
+  "Return END moved back over the newlines that end TEXT between START and END."
+  (if (and (< start end) (= (aref text (1- end)) ?\n))
+      (prisma-md--trim-end text start (1- end))
+    end))
+
+(defun prisma-md--block-node (node inline-root text)
+  "Return the model node of the block-level treesit NODE.
 INLINE-ROOT is the inline tree-sitter root; TEXT is the source string."
   (let ((type (treesit-node-type node))
         (start (treesit-node-start node))
@@ -238,9 +257,11 @@ INLINE-ROOT and TEXT are forwarded to inline parsing."
   (let* ((start (treesit-node-start node))
          (end (treesit-node-end node))
          (info (prisma-ts-child-by-type node "info_string"))
-         (lang-node (when info
-                      (prisma-ts-child-by-type info "language")))
-         (language (when lang-node (treesit-node-text lang-node t)))
+         ;; The whole info string, as Org keeps the header arguments too
+         (language (when-let* ((info)
+                               (text (string-trim (treesit-node-text info t)))
+                               ((not (string-empty-p text))))
+                     text))
          (content-node (prisma-ts-child-by-type
                         node "code_fence_content"))
          (raw-body (if content-node
@@ -345,16 +366,17 @@ logical cell content; the renderer re-escapes on emit."
      :start start :end end :source-format 'markdown)))
 
 (defun prisma-md--unescape-cell-pipes (node)
-  "Replace `\\|' with `|' in any `text' NODE value (returning NODE).
-An escaped pipe the inline grammar parsed apart becomes a text node."
+  "Return NODE with \\| as | in its text and code values, its children too.
+GFM unescapes a pipe of a cell inside any inline span.  An escape the
+inline grammar parsed apart, a `passthrough' of \\|, becomes text."
   (pcase (prisma-model-type node)
-    ('text
-     (let ((v (prisma-model-prop node :value)))
-       (if (and v (string-match-p "\\\\|" v))
-           (plist-put (copy-sequence node) :props
-                      (list :value (replace-regexp-in-string
-                                    "\\\\|" "|" v)))
-         node)))
+    ((or 'text 'code)
+     (prisma-model-node (prisma-model-type node)
+                        :start (prisma-model-start node)
+                        :end (prisma-model-end node)
+                        :source-format 'markdown
+                        :props (list :value (string-replace
+                                             "\\|" "|" (prisma-model-prop node :value)))))
     ('passthrough
      (if (equal (prisma-model-prop node :text) "\\|")
          (prisma-model-text :value "|"
@@ -362,7 +384,13 @@ An escaped pipe the inline grammar parsed apart becomes a text node."
                             :end (prisma-model-end node)
                             :source-format 'markdown)
        node))
-    (_ node)))
+    (_ (prisma-model-node (prisma-model-type node)
+                          :start (prisma-model-start node)
+                          :end (prisma-model-end node)
+                          :source-format 'markdown
+                          :children (mapcar #'prisma-md--unescape-cell-pipes
+                                            (prisma-model-children node))
+                          :props (prisma-model-props node)))))
 
 (defun prisma-md--render-cell-child (child)
   "Render CHILD inside a table cell with appropriate pipe escaping.
@@ -467,13 +495,15 @@ values leave out the characters in HOLES."
                        "")))
          (prisma-model-code
           :value value :start start :end end :source-format 'markdown)))
+      ("hard_line_break"
+       (prisma-model-linebreak :start start :end end :source-format 'markdown))
       ("inline_link"
        (let* ((lt (prisma-ts-child-by-type node "link_text"))
               (ld (prisma-ts-child-by-type node "link_destination"))
               (desc (when lt (prisma-md--slice text (treesit-node-start lt)
                                                (treesit-node-end lt) holes)))
               (url (when ld (treesit-node-text ld t)))
-              (children (when desc
+              (children (unless (member desc '(nil ""))
                           (list (prisma-model-text
                                  :value desc
                                  :start (treesit-node-start lt)
@@ -505,12 +535,17 @@ values leave out the characters in HOLES."
         :start start :end end :source-format 'markdown)))))
 
 (defun prisma-md--flanked-p (node text)
-  "Return nil when space opens or closes the content of NODE in TEXT.
-tree-sitter-markdown takes ~a ~ for a strikethrough, GFM does not."
+  "Return nil when whitespace opens or closes the content of NODE in TEXT.
+GFM looks past the whole run of tildes on each side; tree-sitter-markdown
+splits a run, and takes ~~a ~~ for the strikethrough of \"a ~\"."
   (if-let* ((range (prisma-ts-content-range node "emphasis_delimiter")))
-      (and (< (car range) (cdr range))
-           (not (memq (aref text (car range)) '(?\s ?\t ?\n)))
-           (not (memq (aref text (1- (cdr range))) '(?\s ?\t ?\n))))
+      (let ((first (cl-loop for i from (car range) below (cdr range)
+                            unless (= (aref text i) ?~) return (aref text i)))
+            (last (cl-loop for i downfrom (1- (cdr range)) to (car range)
+                           unless (= (aref text i) ?~) return (aref text i))))
+        (and first
+             (not (memq first '(?\s ?\t ?\n)))
+             (not (memq last '(?\s ?\t ?\n)))))
     t))
 
 (defun prisma-md--strike-children (node text holes)
@@ -636,7 +671,9 @@ line, not only at the start as CommonMark does."
                              ('checked "[x] ")
                              ('unchecked "[ ] ")
                              (_ ""))
-                           content)))
+                           ;; A line of the item past its first lines up under its text.
+                           (string-replace "\n" (concat "\n" (make-string (length marker) ?\s))
+                                           content))))
                items "\n")))
 
 (defun prisma-md--render-list-item (node)
@@ -676,23 +713,26 @@ extra `table-separator' children (Org allows multiple hlines) are
 dropped and a single separator is injected after the first row if
 none was present."
   (let* ((children (prisma-model-children node))
-         (rows-only (cl-remove-if
-                     (lambda (c)
-                       (eq (prisma-model-type c) 'table-separator))
-                     children))
+         (rows-only (or (cl-remove-if
+                         (lambda (c)
+                           (eq (prisma-model-type c) 'table-separator))
+                         children)
+                        ;; A table of rules alone gets an empty header row:
+                        ;; GFM has no table without one, and a table with no
+                        ;; text in the mirror would be deleted on commit.
+                        (list (prisma-model-table-row
+                               :children (list (prisma-model-table-cell))))))
          (effective
-          (if (null rows-only)
-              nil
-            (let (acc inserted)
-              (dolist (c rows-only)
-                (push c acc)
-                (when (and (not inserted)
-                           (eq (prisma-model-type c) 'table-row))
-                  (push (prisma-model-table-separator
-                         :source-format 'markdown)
-                        acc)
-                  (setq inserted t)))
-              (nreverse acc))))
+          (let (acc inserted)
+            (dolist (c rows-only)
+              (push c acc)
+              (when (and (not inserted)
+                         (eq (prisma-model-type c) 'table-row))
+                (push (prisma-model-table-separator
+                       :source-format 'markdown)
+                      acc)
+                (setq inserted t)))
+            (nreverse acc)))
          (first-row (car rows-only))
          (header-widths
           (when first-row

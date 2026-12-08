@@ -130,13 +130,29 @@ FORMAT is `org', `markdown' or nil for a buffer of neither format."
         (expect (get-text-property 0 'yank-handler converted)
                 :to-equal handler))))
 
-  (it "pastes as-is when the conversion fails"
+  (it "reads the handler of a one-character kill"
+    (prisma-yank-test-with-buffer 'org
+      (expect (prisma-yank--transform
+               (propertize "x" 'prisma-format 'markdown
+                           'yank-handler '(evil-yank-block-handler ("x"))))
+              :to-equal "x")
+      (let ((converted (prisma-yank--transform
+                        (propertize "\n" 'prisma-format 'markdown
+                                    'yank-handler '(evil-yank-line-handler nil t)))))
+        ;; the stub renders "org:\n": a final newline it already has stays single
+        (expect converted :to-equal "org:\n")
+        (expect (get-text-property 0 'yank-handler converted)
+                :to-equal '(evil-yank-line-handler nil t)))))
+
+  (it "pastes as-is when the conversion fails, and says why"
     (spy-on 'prisma-parse :and-call-fake (lambda (&rest _) (error "Boom")))
     (spy-on 'message)
     (prisma-yank-test-with-buffer 'org
       (expect (prisma-yank--transform
                (propertize "# hi" 'prisma-format 'markdown))
-              :to-equal "# hi"))))
+              :to-equal "# hi"))
+    (expect 'message :to-have-been-called-with
+            "prisma: pasting as-is, conversion failed (%s)" "Boom")))
 
 (describe "prisma-yank--evil-paste-a"
   (it "pastes once and unconverted on a bare C-u"
@@ -173,6 +189,21 @@ FORMAT is `org', `markdown' or nil for a buffer of neither format."
             :to-be nil)
     (expect (advice-member-p #'prisma-yank--reading-kill-a 'current-kill)
             :to-be nil))
+
+  (it "advises Evil's paste commands while Evil is loaded, and only then"
+    ;; Emacs keeps the advice of an undefined function aside until it is defined.
+    (cl-letf (((symbol-function 'evil-paste-after) #'ignore)
+              ((symbol-function 'evil-paste-before) #'ignore))
+      (dlet ((features (cons 'evil features)))
+        (prisma-yank-mode 1)
+        (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-after) :to-be-truthy)
+        (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-before) :to-be-truthy)
+        (prisma-yank-mode -1)
+        (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-after) :to-be nil))
+      (prisma-yank-mode 1)
+      (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-after) :to-be nil)
+      (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-before) :to-be nil)
+      (prisma-yank-mode -1)))
 
   (it "converts a real kill on a real yank"
     (prisma-yank-test-stub-conversion)

@@ -14,6 +14,7 @@
 (require 'prisma-md)
 (require 'prisma-org)
 (require 'prisma-test-gen)
+(require 'prisma-test-spec)
 
 (defun prisma-test-md->org (md)
   "Parse MD, render to Org, return string."
@@ -70,7 +71,43 @@
   (it "keeps YAML front matter as text"
     (let ((node (prisma-test-md-first "---\ntitle: x\n---\n\n# Hi\n")))
       (expect (prisma-model-type node) :to-be 'passthrough)
-      (expect (prisma-model-prop node :text) :to-equal "---\ntitle: x\n---"))))
+      (expect (prisma-model-prop node :text) :to-equal "---\ntitle: x\n---")))
+
+  (it "reads tildes that a space closes as text, though the grammar splits the run"
+    (expect (prisma-test-md->org "~~a ~~") :to-equal "~~a ~~")
+    (expect (prisma-test-md->org "~~a~~ ~a~") :to-equal "+a+ +a+"))
+
+  (it "reads a hard line break as one"
+    (expect (prisma-test-md->org "a  \nb") :to-equal "a\\\\\nb")
+    (expect (prisma-test-md->org "a\\\nb") :to-equal "a\\\\\nb"))
+
+  (it "unescapes a pipe of a cell inside a code span"
+    (expect (prisma-test-md->org "| `a\\|b` |\n|---|\n") :to-equal "| ~a\\|b~ |\n|--------|")
+    (expect (prisma-render 'markdown (prisma-parse 'org (prisma-test-md->org "| `a\\|b` |\n|---|\n")))
+            :to-equal "| `a\\|b` |\n|--------|"))
+
+  (it "keeps the whole info string of a code block"
+    (expect (prisma-test-md->org "```R :results output\nx\n```")
+            :to-equal "#+begin_src R :results output\nx\n#+end_src"))
+
+  (it "keeps the lines of a list item that line up under its text"
+    (expect (prisma-test-md->org "- a\n  b\n- c") :to-equal "- a\n  b\n- c")
+    (expect (prisma-test-md->org "- a\nb") :to-equal "- a\n  b"))
+
+  (it "writes a link or image with no destination or description"
+    (dolist (md '("[a]()" "![a]()" "![](u)"))
+      (expect (prisma-render 'markdown (prisma-parse 'markdown md)) :to-equal md))
+    (expect (prisma-test-md->org "[a]()") :to-equal "[[][a]]")
+    (expect (prisma-test-md->org "![a]()") :to-equal "![a]()")
+    (expect (prisma-test-md->org "![](u)") :to-equal "![](u)"))
+
+  (it "writes the alignment markers of a table"
+    (expect (prisma-render 'markdown
+                           (prisma-parse 'markdown "| L | C | R |\n|:---|:---:|---:|\n| 1 | 2 | 3 |\n"))
+            :to-equal "| L | C | R |\n|:--|:-:|--:|\n| 1 | 2 | 3 |"))
+
+  (it "reads a closing fence that ends the input after a leading newline"
+    (expect (prisma-test-md->org "\n```\na\n```") :to-equal "#+begin_src \na\n#+end_src")))
 
 (describe "Grammar guard"
 
@@ -95,7 +132,30 @@
         (expect (cadr err) :not :to-match "markdown,"))))
 
   (it "parses normally when grammars are available"
-    (expect (prisma-md-parse "# hi\n") :not :to-throw)))
+    (expect (prisma-md-parse "# hi\n") :not :to-throw))
+
+  (it "installs the missing grammars only, from their recipes"
+    (let (installed)
+      (cl-letf (((symbol-function 'treesit-language-available-p)
+                 (lambda (lang) (eq lang 'markdown)))
+                ((symbol-function 'treesit-install-language-grammar)
+                 (lambda (lang)
+                   (push (list lang (alist-get lang treesit-language-source-alist)) installed))))
+        (spy-on 'message)
+        (prisma-md-install-grammars)
+        (expect installed :to-equal
+                (list (list 'markdown-inline
+                            (alist-get 'markdown-inline prisma-md--grammar-recipes))))
+        (expect 'message :to-have-been-called-with "Prisma: markdown grammars ready")))))
+
+(describe "Markdown contracts"
+
+  (it "fences a code block body with the shortest run that closes only it"
+    (stest/checking 'prisma-md--fence '(:spec-test-check/opts (:num-tests 200 :seed 42))))
+
+  (it "writes the separator of a column for its alignment"
+    (stest/checking 'prisma-md--alignment-dashes
+                    '(:spec-test-check/opts (:num-tests 200 :seed 42)))))
 
 (describe "Code fences"
 
@@ -158,11 +218,16 @@
 
 (describe "Markdown text of any shape"
 
-  (it "parses without an error into nodes inside the text"
+  (it "parses without an error into model nodes inside the text"
     (tc/checking "markdown text" (:num-tests 300 :seed 42)
         [text prisma-test-gen-noise]
-      (let ((children (prisma-model-children (prisma-parse 'markdown text))))
+      (let* ((ast (prisma-parse 'markdown text))
+             (children (prisma-model-children ast)))
         (prisma-test-md->org text)
+        (expect ast :to-conform-to :prisma/node)
+        (expect (prisma-test-spec-formats ast) :to-equal '(markdown))
+        (expect (list (prisma-model-start ast) (prisma-model-end ast))
+                :to-equal (list 0 (length text)))
         (dolist (child children)
           (expect (<= 0 (prisma-model-start child) (prisma-model-end child) (length text))
                   :to-be-truthy))
@@ -176,6 +241,6 @@
 (provide 'prisma-md-tests)
 
 ;; Local Variables:
-;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; read-symbol-shorthands: (("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
 ;; End:
 ;;; prisma-md-tests.el ends here

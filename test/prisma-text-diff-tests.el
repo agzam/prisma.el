@@ -140,37 +140,150 @@
                     children mirror-text matches
                     source-texts mirror-texts 'markdown 'org)))
       ;; Both unchanged -> uses original source bytes joined with \n\n
-      (expect result :to-equal "# Title\n\nBody text.")))
+      (expect result :to-equal "# Title\n\nBody text."))))
 
-  (it "re-renders changed nodes while preserving unchanged ones"
-    (let* ((children (list (list :type 'heading :start 0 :end 7)
-                           (list :type 'paragraph :start 9 :end 19)))
-           (mirror-text "* Title\n\nNew text!!")
-           (matches (vector 0 1))
-           (source-texts (vector "# Title" "Body text."))
-           (mirror-texts (vector "* Title" "Body text."))
-           (result (prisma--build-unified-replacement
-                    children mirror-text matches
-                    source-texts mirror-texts 'markdown 'org)))
-      ;; Heading unchanged (original source), paragraph re-rendered
-      (expect result :to-match "^# Title\n\n")
-      (expect result :to-match "New text!!")))
+;;;; Positional gap fill and in-place patching
 
-  (it "handles unmatched (new) nodes"
-    (let* ((children (list (list :type 'heading :start 0 :end 7)
-                           (list :type 'paragraph :start 9 :end 22)
-                           (list :type 'paragraph :start 24 :end 34)))
-           (mirror-text "* Title\n\nNew paragraph\n\nBody text.")
-           (matches (vector 0 nil 1))
-           (source-texts (vector "# Title" "Body text."))
-           (mirror-texts (vector "* Title" "Body text."))
-           (result (prisma--build-unified-replacement
-                    children mirror-text matches
-                    source-texts mirror-texts 'markdown 'org)))
-      ;; Heading and last paragraph from source, middle is new
-      (expect result :to-match "^# Title")
-      (expect result :to-match "New paragraph")
-      (expect result :to-match "Body text\\.$"))))
+(defun prisma-test-segments (text &rest runs)
+  "Return the property intervals of TEXT with node indices RUNS.
+RUNS holds (START END IDX) triples in buffer positions."
+  (with-temp-buffer
+    (insert text)
+    (dolist (run runs)
+      (put-text-property (nth 0 run) (nth 1 run) 'prisma-node-idx (nth 2 run)))
+    (prisma--scan-property-intervals)))
+
+(defun prisma-test-nodes (&rest ranges)
+  "Return paragraph nodes over RANGES, (START . END) string positions."
+  (mapcar (lambda (range) (list :type 'paragraph :start (car range) :end (cdr range)))
+          ranges))
+
+(describe "prisma--match-nodes gap fill"
+
+  (it "gives a node whose text lost its index the one index left over"
+    (let ((segs (prisma-test-segments "AAANEWCCC" '(1 4 0) '(7 10 2)))
+          (nodes (prisma-test-nodes '(0 . 3) '(3 . 6) '(6 . 9))))
+      (expect (prisma--match-nodes nodes "" segs 3) :to-equal [0 1 2])
+      (expect (prisma--match-nodes nodes "" segs) :to-equal [0 nil 2])
+      (expect (prisma--match-nodes nodes "" segs 4) :to-equal [0 nil 2])))
+
+  (it "fills no gap when the indices would go out of order"
+    (let ((segs (prisma-test-segments "NEWBBBNEW" '(4 7 0)))
+          (nodes (prisma-test-nodes '(0 . 3) '(3 . 6) '(6 . 9))))
+      (expect (prisma--match-nodes nodes "" segs 3) :to-equal [nil 0 nil]))))
+
+(describe "prisma--patchable-p"
+
+  (it "patches around nodes the parser split, while their text is unchanged"
+    (let ((segs (prisma-test-segments "AX\n\nB1\n\nB2" '(1 3 0) '(5 11 1))))
+      (expect (prisma--patchable-p [0 nil nil] 2 (prisma-test-nodes '(0 . 2) '(4 . 6) '(8 . 10))
+                                   "AX\n\nB1\n\nB2" ["AA" "B1\n\nB2"] segs)
+              :to-be-truthy)))
+
+  (it "does not patch around a node the parser split once its text changed"
+    (let ((segs (prisma-test-segments "AX\n\nB1\n\nBX" '(1 3 0) '(5 11 1))))
+      (expect (prisma--patchable-p [0 nil nil] 2 (prisma-test-nodes '(0 . 2) '(4 . 6) '(8 . 10))
+                                   "AX\n\nB1\n\nBX" ["AA" "B1\n\nB2"] segs)
+              :to-be nil)))
+
+  (it "does not patch around a new node, whose text holds no index"
+    (let ((segs (prisma-test-segments "AA\n\nBB\n\nA" '(1 3 0) '(5 7 1))))
+      (expect (prisma--patchable-p [0 1 nil] 2 (prisma-test-nodes '(0 . 2) '(4 . 6) '(8 . 9))
+                                   "AA\n\nBB\n\nA" ["AA" "BB"] segs)
+              :to-be nil)))
+
+  (it "does not patch when an old node is gone or out of order"
+    (let ((segs (prisma-test-segments "AA\n\nBB" '(1 3 0) '(5 7 1)))
+          (nodes (prisma-test-nodes '(0 . 2) '(4 . 6))))
+      (expect (prisma--patchable-p [0 1] 3 nodes "AA\n\nBB" ["AA" "BB" "CC"] segs) :to-be nil)
+      (expect (prisma--patchable-p [1 0] 2 nodes "AA\n\nBB" ["AA" "BB"] segs) :to-be nil)
+      (expect (prisma--patchable-p [0 1] 2 nodes "AA\n\nBB" ["AA" "BB"] segs) :to-be-truthy))))
+
+;;;; Cursor mapping
+
+(defconst prisma-test-ranges
+  (gen/let [n (gen/choose 0 4)
+            src (gen/vector (gen/tuple (gen/choose 0 3) (gen/choose 1 9)) n)
+            tgt (gen/vector (gen/tuple (gen/choose 0 3) (gen/choose 0 9)) n)
+            pos (gen/choose 0 50)]
+    (let ((nodes (lambda (sizes)
+                   (cdr (seq-reduce (pcase-lambda (`(,end . ,nodes) `[,gap ,len])
+                                      (cons (+ end gap len)
+                                            (append nodes (list (list :type 'paragraph
+                                                                      :start (+ end gap)
+                                                                      :end (+ end gap len))))))
+                                    sizes (list 0))))))
+      (list pos (funcall nodes src) (funcall nodes tgt))))
+  "Generator of (POS SOURCE-NODES TARGET-NODES), node lists of one length.")
+
+(describe "prisma--map-position"
+
+  (it "maps a position inside a node into the node of the same index, in order"
+    (tc/checking "map position" (:num-tests 300 :seed 42)
+        [[pos src tgt] prisma-test-ranges]
+      (let ((found (prisma--find-node-at-pos pos src)))
+        (expect (and found (eq (cdr found) (nth (car found) src))) :to-be (and found t))
+        (expect (seq-find (lambda (node) (and (<= (prisma-model-start node) pos)
+                                              (< pos (prisma-model-end node))))
+                          src)
+                :to-be (cdr found))
+        (when-let* ((found)
+                    (s (cdr found))
+                    (target (nth (car found) tgt))
+                    (mapped (prisma--map-position pos src tgt)))
+          (expect (<= (prisma-model-start target) mapped (prisma-model-end target)) :to-be-truthy)
+          (expect (prisma--map-position (prisma-model-start s) src tgt)
+                  :to-equal (prisma-model-start target))
+          (when (= (- (prisma-model-end s) (prisma-model-start s))
+                   (- (prisma-model-end target) (prisma-model-start target)))
+            (expect (- mapped (prisma-model-start target))
+                    :to-equal (- pos (prisma-model-start s))))
+          (when (< (1+ pos) (prisma-model-end s))
+            (expect (<= mapped (prisma--map-position (1+ pos) src tgt)) :to-be-truthy))))))
+
+  (it "maps a position between nodes in proportion to the whole text"
+    (let ((src (prisma-test-nodes '(0 . 4) '(6 . 10)))
+          (tgt (prisma-test-nodes '(0 . 8) '(10 . 20))))
+      (expect (prisma--map-position 5 src tgt) :to-equal 10)
+      (expect (prisma--map-position 30 src tgt) :to-equal 20)
+      (expect (prisma--map-position 5 src nil) :to-equal 1)
+      (expect (prisma--map-position 0 nil nil) :to-equal 0)
+      (expect (prisma--map-position 7 nil (prisma-test-nodes '(0 . 3))) :to-equal 1))))
+
+;;;; Format dispatch
+
+(describe "Format dispatch"
+
+  (it "knows the format, the target and the major mode of each format"
+    (with-temp-buffer
+      (expect (prisma--detect-source-format) :to-be nil)
+      (setq major-mode 'gfm-mode)
+      (expect (prisma--detect-source-format) :to-be 'markdown)
+      (setq major-mode 'org-mode)
+      (expect (prisma--detect-source-format) :to-be 'org))
+    (expect (mapcar #'prisma--target-for-source '(markdown org rst)) :to-equal '(org markdown nil))
+    (expect (mapcar #'prisma--major-mode-for-format '(org markdown rst))
+            :to-equal '(org-mode markdown-mode fundamental-mode)))
+
+  (it "signals for a format it has no parser or renderer for"
+    (expect (prisma-parse 'rst "x") :to-throw 'error)
+    (expect (prisma-render 'rst '(:type document)) :to-throw 'error)
+    (expect (prisma-render-node 'rst '(:type document)) :to-throw 'error))
+
+  (it "loads the parser or renderer of the format it is asked for"
+    (spy-on 'require :and-call-through)
+    (spy-on 'prisma-md-parse :and-return-value '(:type document))
+    (let ((doc (prisma-model-document :children (list (prisma-model-paragraph)))))
+      (prisma-parse 'org "x")
+      (expect 'require :to-have-been-called-with 'prisma-org)
+      (prisma-parse 'markdown "x")
+      (expect 'require :to-have-been-called-with 'prisma-md)
+      (dolist (call (list (lambda () (prisma-render 'org doc)) (lambda () (prisma-render 'markdown doc))
+                          (lambda () (prisma-render-node 'org doc))
+                          (lambda () (prisma-render-node 'markdown doc))))
+        (spy-calls-reset 'require)
+        (funcall call)
+        (expect (spy-calls-count 'require) :to-equal 1)))))
 
 ;;;; prisma--same-structure-p
 

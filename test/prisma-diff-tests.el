@@ -25,6 +25,14 @@
             (prisma-model-document :children (if reverse (reverse new) new)))))
   "Generator of (OLD NEW) documents; NEW keeps some children of OLD.")
 
+(defun prisma-test-diff-tweak (node)
+  "Return NODE with an x after each string of its tree."
+  (prisma-model-node (prisma-model-type node)
+                     :children (mapcar #'prisma-test-diff-tweak (prisma-model-children node))
+                     :props (seq-mapcat (pcase-lambda (`(,key ,value))
+                                          (list key (if (stringp value) (concat value "x") value)))
+                                        (seq-partition (prisma-model-props node) 2))))
+
 (defun prisma-test-subsequence-p (items seq)
   "Return non-nil when ITEMS occur in SEQ in the same order, by `eq'."
   (null (seq-reduce (lambda (wanted node) (if (eq node (car wanted)) (cdr wanted) wanted))
@@ -65,7 +73,31 @@
         (expect (prisma-test-subsequence-p (mapcar #'car unchanged) (prisma-model-children old))
                 :to-be-truthy)
         (expect (prisma-test-subsequence-p (mapcar #'cdr unchanged) (prisma-model-children new))
+                :to-be-truthy)
+        (expect (prisma-test-subsequence-p (mapcar #'car modified) (prisma-model-children old))
+                :to-be-truthy)
+        (expect (prisma-test-subsequence-p (mapcar #'cdr modified) (prisma-model-children new))
                 :to-be-truthy))))
+
+  (it "reports a child edited in place as modified, and the others unchanged"
+    (tc/checking "edit one child" (:num-tests 200 :seed 42)
+        [doc prisma-test-gen-document
+         k gen/nat]
+      (when-let* ((children (prisma-model-children doc))
+                  (k (mod k (length children)))
+                  (old (nth k children))
+                  (edited (prisma-test-diff-tweak old))
+                  ;; Content repeated elsewhere may match first; a rule has none to edit.
+                  ((= 1 (seq-count (lambda (node) (equal (prisma-model-content-hash node)
+                                                         (prisma-model-content-hash old)))
+                                   children)))
+                  ((not (equal (prisma-model-content-hash old) (prisma-model-content-hash edited)))))
+        (let ((d (prisma-diff-ast doc (prisma-model-document
+                                       :children (append (seq-take children k) (list edited)
+                                                         (seq-drop children (1+ k)))))))
+          (expect (plist-get d :modified) :to-equal (list (cons old edited)))
+          (expect (mapcar #'car (plist-get d :unchanged)) :to-equal (remq old children))
+          (expect (append (plist-get d :inserted) (plist-get d :deleted)) :to-be nil)))))
 
   (it "finds a document unchanged against itself"
     (tc/checking "self diff" (:num-tests 100 :seed 42)

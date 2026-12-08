@@ -190,6 +190,15 @@ Return list of (BUF-START BUF-END NODE-IDX-OR-NIL)."
                          (get-text-property pos 'prisma-node-idx))
            do (setq pos next)))
 
+(defun prisma--node-indices (node segments)
+  "Return the node indices of the SEGMENTS that overlap the text of NODE."
+  (when-let* ((ns (prisma-model-start node))
+              (ne (prisma-model-end node)))
+    ;; String positions are buffer positions minus one.
+    (seq-uniq (seq-keep (pcase-lambda (`(,ss ,se ,si))
+                          (and si (< ss (1+ ne)) (< (1+ ns) se) si))
+                        segments))))
+
 (defun prisma--match-nodes (new-children _mirror-text segments
                                              &optional num-old-nodes)
   "Match NEW-CHILDREN to original nodes via text-property hints.
@@ -203,25 +212,12 @@ the old node-idx (integer) if matched, or nil."
   (let* ((n (length new-children))
          (matches (make-vector n nil))
          (claim-map (make-hash-table :test 'eql)))
-    ;; Phase 1: find candidate match for each new node
+    ;; Phase 1: a node whose text carries a single index is its candidate
     (cl-loop
      for node in new-children
      for i from 0
-     do (when-let* ((ns (prisma-model-start node))
-                    (ne (prisma-model-end node))
-                    ;; String positions -> buffer positions
-                    (buf-s (1+ ns))
-                    (buf-e (1+ ne)))
-          (let (idx-set)
-            (dolist (seg segments)
-              (let ((ss (nth 0 seg))
-                    (se (nth 1 seg))
-                    (si (nth 2 seg)))
-                (when (and si (< ss buf-e) (< buf-s se))
-                  (cl-pushnew si idx-set))))
-            ;; Single unique idx -> candidate
-            (when (= (length idx-set) 1)
-              (aset matches i (car idx-set))))))
+     do (pcase (prisma--node-indices node segments)
+          (`(,idx) (aset matches i idx))))
     ;; Phase 2: resolve conflicts (multiple new nodes claiming same old)
     (cl-loop
      for i from 0 below n
@@ -277,49 +273,37 @@ original - the edit preserved document structure."
                 always (eql (aref matches i) i))))
 
 (defun prisma--patchable-p (matches num-old-nodes
-                                       new-children new-mirror mirror-texts)
-  "Return t when MATCHES allow safe in-place patching.
-NUM-OLD-NODES is the original node count.  For near-same-structure
-cases (parser round-trip node-count drift): monotonic non-nil entries,
-no deletions, high coverage, and unmatched new children are parser
-artifacts (not user-added content).  NEW-CHILDREN, NEW-MIRROR, and
-MIRROR-TEXTS are needed to inspect unmatched nodes."
-  (let ((n (length matches))
-        (prev -1) (matched 0) (ok t))
-    (cl-loop for i from 0 below n
-             for v = (aref matches i)
-             while ok
-             when v do (if (< prev v)
-                           (progn (setq prev v) (cl-incf matched))
-                         (setq ok nil)))
-    (and ok
-         (< 0 matched)
-         ;; No deletions: at least as many new children as old nodes
-         (>= n num-old-nodes)
-         ;; High coverage: nearly all old nodes matched
-         (>= matched (- num-old-nodes 3))
-         ;; Unmatched new children are parser artifacts, not user content:
-         ;; each one's text is found in a matched node.  Patching skips
-         ;; unmatched children, so user content must take the other path.
-         (cl-loop
-          for i from 0 below n
-          for v = (aref matches i)
-          always
-          (or v
-              (let* ((node (nth i new-children))
-                     (txt (string-trim
-                           (substring new-mirror
-                                      (prisma-model-start node)
-                                      (prisma-model-end node)))))
-                (or (string-empty-p txt)
-                    (cl-loop
-                     for j from 0 below n
-                     for vj = (aref matches j)
-                     thereis
-                     (and vj
-                          (< vj (length mirror-texts))
-                          (string-search txt
-                                         (aref mirror-texts vj)))))))))))
+                                       new-children new-mirror mirror-texts
+                                       segments)
+  "Return t when patching keeps every edit, given MATCHES of NEW-CHILDREN.
+Each of the NUM-OLD-NODES old nodes needs one new node matched to it, or
+else to read back unchanged as new nodes that carry its index alone in
+SEGMENTS, their text in NEW-MIRROR the same as in MIRROR-TEXTS."
+  (let* ((keys (cl-loop for node in new-children
+                        for i from 0
+                        collect (or (aref matches i)
+                                    (pcase (prisma--node-indices node segments)
+                                      (`(,idx) (list idx))))))
+         (olds (mapcar (lambda (key) (if (consp key) (car key) key)) keys)))
+    (and (seq-every-p #'identity keys)
+         (equal olds (sort (copy-sequence olds) #'<))
+         (equal (seq-uniq olds) (number-sequence 0 (1- num-old-nodes)))
+         (seq-every-p
+          (lambda (idx)
+            (let ((own (seq-filter (lambda (key) (eql idx (if (consp key) (car key) key)))
+                                   keys)))
+              (or (equal own (list idx))
+                  ;; A parser artifact: patching keeps its source bytes.
+                  (and (seq-every-p #'consp own)
+                       (equal (string-trim (prisma--run-text idx segments new-mirror))
+                              (string-trim (aref mirror-texts idx)))))))
+          (seq-uniq olds)))))
+
+(defun prisma--run-text (idx segments mirror)
+  "Return the text of MIRROR that the SEGMENTS of node index IDX cover."
+  (mapconcat (pcase-lambda (`(,ss ,se ,si))
+               (if (eql si idx) (substring mirror (1- ss) (1- se)) ""))
+             segments ""))
 
 (defun prisma--patch-in-place
     (source-text render-map matches new-children new-mirror
@@ -530,9 +514,8 @@ When a region is active, converts only the selected region."
                               (buffer-name source-buf) target-fmt))
          (mirror-buf (get-buffer-create mirror-name))
          (source-tick (buffer-modified-tick source-buf)))
-    (let* ((source-pos (1- (point)))
-           (win-offset (when (eq (window-buffer) (current-buffer))
-                         (count-lines (window-start) (point))))
+    (let* ((source-pos (- (point) (if region-active region-beg 1)))
+           (win-offset (prisma--window-line))
            (render-result (prisma-render-with-map target-fmt source-ast))
            (rendered (car render-result))
            (render-map (cdr render-result))
@@ -614,8 +597,7 @@ text properties, emits original source bytes for unchanged nodes."
          (mirror-texts prisma--mirror-texts)
          (region-bounds prisma--region-bounds)
          (mirror-pos (1- (point)))
-         (win-offset (when (eq (window-buffer) (current-buffer))
-                       (count-lines (window-start) (point))))
+         (win-offset (prisma--window-line))
          (new-mirror (buffer-substring-no-properties
                       (point-min) (point-max)))
          (target-pos (prisma--map-position
@@ -639,7 +621,7 @@ text properties, emits original source bytes for unchanged nodes."
           (let ((prisma--skip-kill-confirm t))
             (kill-buffer (current-buffer)))
           (switch-to-buffer source-buf)
-          (goto-char (min (1+ target-pos) (point-max)))
+          (goto-char (prisma--source-point target-pos region-bounds))
           (when win-offset (recenter win-offset))
           (message "prisma: no changes to commit"))
       ;; Unified commit: re-parse mirror, match nodes, build replacement
@@ -653,7 +635,8 @@ text properties, emits original source bytes for unchanged nodes."
                                   matches (length mirror-texts))
                                  (prisma--patchable-p
                                   matches (length mirror-texts)
-                                  new-children new-mirror mirror-texts)))
+                                  new-children new-mirror mirror-texts
+                                  segments)))
              (patched (if same-structure
                           (prisma--patch-in-place
                            source-text render-map matches
@@ -695,9 +678,7 @@ Please report this as a bug"))
         (let ((prisma--skip-kill-confirm t))
           (kill-buffer (current-buffer)))
         (switch-to-buffer source-buf)
-        (let ((dest (+ (1+ target-pos)
-                       (if region-bounds (car region-bounds) 0))))
-          (goto-char (min dest (point-max))))
+        (goto-char (prisma--source-point target-pos region-bounds))
         (when win-offset (recenter win-offset))
         (message "prisma: committed %d change(s)" nchanged)))))
 
@@ -712,9 +693,9 @@ Please report this as a bug"))
   (let* ((source-buf prisma--source-buffer)
          (source-ast prisma--source-ast)
          (target-fmt prisma--target-format)
+         (region-bounds prisma--region-bounds)
          (mirror-pos (1- (point)))
-         (win-offset (when (eq (window-buffer) (current-buffer))
-                       (count-lines (window-start) (point))))
+         (win-offset (prisma--window-line))
          (mirror-text (buffer-substring-no-properties
                        (point-min) (point-max)))
          (mirror-ast (prisma-parse target-fmt mirror-text))
@@ -726,23 +707,36 @@ Please report this as a bug"))
     (kill-buffer (current-buffer))
     (when (buffer-live-p source-buf)
       (switch-to-buffer source-buf)
-      (goto-char (min (1+ target-pos) (point-max)))
+      (goto-char (prisma--source-point target-pos region-bounds))
       (when win-offset (recenter win-offset)))
     (message "prisma: conversion cancelled")))
 
+(defun prisma--window-line ()
+  "Return the line of point counted from the top of the window, or nil.
+Nil when the selected window does not show the current buffer."
+  (when (eq (window-buffer) (current-buffer))
+    (count-lines (window-start) (line-beginning-position))))
+
+(defun prisma--source-point (pos region-bounds)
+  "Return the source buffer position of POS, an offset in the converted text.
+REGION-BOUNDS, when non-nil, holds the start of the converted region."
+  (min (+ pos (if region-bounds (car region-bounds) 1))
+       (point-max)))
+
 (defun prisma-diff ()
-  "Display a summary of pending edits against the source buffer."
+  "Display a summary of the edits made in the mirror since the conversion.
+It compares the mirror with its text at conversion, in one format: the
+two parsers give a few nodes different props for the same content."
   (interactive)
   (unless prisma-mirror-mode
     (error "Prisma: not in a mirror buffer"))
   (let* ((target-fmt prisma--target-format)
-         (source-ast prisma--source-ast)
          (mirror-text (buffer-substring-no-properties
                        (point-min) (point-max)))
-         (mirror-ast (prisma-parse target-fmt mirror-text))
          (diff (progn
                  (require 'prisma-diff)
-                 (prisma-diff-ast source-ast mirror-ast))))
+                 (prisma-diff-ast (prisma-parse target-fmt prisma--mirror-text)
+                                  (prisma-parse target-fmt mirror-text)))))
     (with-output-to-temp-buffer "*prisma-diff*"
       (princ (format "Modified: %d node(s)\n" (length (plist-get diff :modified))))
       (princ (format "Inserted: %d node(s)\n" (length (plist-get diff :inserted))))

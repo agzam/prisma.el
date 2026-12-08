@@ -81,13 +81,18 @@
                          (mapcar row (cdr (append rows nil)))))))
   "Generator of tables: a header row, a separator, up to two more rows.")
 
+(defconst prisma-test-gen-lines
+  (gen/let [lines (gen/vector prisma-test-gen-inline 1 2)
+            hard gen/boolean]
+    (cdr (seq-mapcat (lambda (inline)
+                       (cons (if hard (prisma-model-linebreak) (prisma-model-text :value "\n"))
+                             inline))
+                     lines)))
+  "Generator of the inline children of one or two lines, maybe a hard break between.")
+
 (defconst prisma-test-gen-paragraph
-  (gen/fmap (lambda (lines)
-              (prisma-model-paragraph
-               :children (cdr (seq-mapcat (lambda (inline)
-                                            (cons (prisma-model-text :value "\n") inline))
-                                          lines))))
-            (gen/vector prisma-test-gen-inline 1 2))
+  (gen/fmap (lambda (children) (prisma-model-paragraph :children children))
+            prisma-test-gen-lines)
   "Generator of paragraphs of one or two lines.")
 
 (defconst prisma-test-gen-block
@@ -98,14 +103,14 @@
       (prisma-model-heading :level level :children inline))
     (gen/let [ordered gen/boolean
               items (gen/vector (gen/tuple (gen/elements '(nil checked unchecked))
-                                           prisma-test-gen-inline)
+                                           prisma-test-gen-lines)
                                 1 3)]
       (prisma-model-list
        :ordered ordered
        :children (mapcar (pcase-lambda (`[,checkbox ,inline])
                            (prisma-model-list-item :checkbox checkbox :children inline))
                          items)))
-    (gen/let [language (gen/elements '(nil "elisp" "text"))
+    (gen/let [language (gen/elements '(nil "elisp" "text" "elisp :results output"))
               lines (gen/vector (gen/elements prisma-test-gen-code-lines) 0 4)]
       (prisma-model-code-block :language language
                                :body (mapconcat (lambda (line) (concat line "\n")) lines "")))

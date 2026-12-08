@@ -107,13 +107,24 @@ Returns list of model nodes."
                    :source-format 'org)
                   nodes)
             (setq pos (1+ pos))))
+         ;; Line break: \\ ending a line that another line follows; the
+         ;; indentation of that line goes with it, as it does in Markdown
+         ((and (= ch ?\\)
+               (or (= pos 0) (/= (aref text (1- pos)) ?\\))
+               (eql pos (string-match "\\\\\\\\[ \t]*\n[ \t]*" text pos)))
+          (push (prisma-model-linebreak
+                 :start (+ start pos)
+                 :end (+ start (match-end 0))
+                 :source-format 'org)
+                nodes)
+          (setq pos (match-end 0)))
          ;; Plain text character (or unmatched markup char).
          ;; Always consume at least one char (prevents infinite loop
          ;; when a markup char like / doesn't form a valid span),
          ;; then scan to the next markup char or end.
          (t
           (let* ((text-start pos)
-                 (next-pos (or (string-match "[][*/~=+]" text (1+ pos))
+                 (next-pos (or (string-match "[][*/~=+\\]" text (1+ pos))
                                len)))
             (push (prisma-model-text
                    :value (substring text text-start next-pos)
@@ -125,76 +136,66 @@ Returns list of model nodes."
     ;; Merge adjacent text nodes
     (prisma-org--merge-text-nodes (nreverse nodes))))
 
+(defconst prisma-org--emphasis-pre '(?\s ?\t ?\n ?- ?\( ?' ?\" ?{)
+  "Characters an opening emphasis marker may follow, as in Org.")
+
+(defconst prisma-org--emphasis-post
+  '(?\s ?\t ?\n ?- ?. ?, ?\; ?: ?! ?? ?' ?\" ?\) ?} ?\\ ?\[)
+  "Characters a closing emphasis marker may precede, as in Org.")
+
 (defun prisma-org--delimited-span (text pos delimiter len)
-  "Find span delimited by DELIMITER char starting at POS in TEXT.
-Returns (POS . END) where END is one past closing delimiter, or nil.
-Follows Org emphasis rules: opening delimiter must be preceded by
-whitespace/BOL/punctuation, closing delimiter must be followed by
-whitespace/EOL/punctuation.  Content must not start or end with space."
-  (when (and (< (1+ pos) len)
+  "Return (POS . END) for the DELIMITER span at POS in TEXT, or nil.
+LEN is the length of TEXT and END is one past the closing delimiter.
+The rules are those of `org-element--parse-generic-emphasis': content of
+one or more characters, not blank at either end, closed by the first
+delimiter that EOL or a post character follows."
+  (when (and (< (+ pos 2) len)
              (= (aref text pos) delimiter)
-             ;; Pre-condition: BOL or preceded by whitespace/punctuation
              (or (= pos 0)
-                 (let ((prev (aref text (1- pos))))
-                   (or (memq prev '(?\s ?\t ?\n))
-                       (memq prev '(?\( ?\[ ?\{ ?\" ?' ?- ?.)))))
-             ;; Content must not start with space
-             (not (= (aref text (1+ pos)) ?\s)))
-    (cl-loop for i from (1+ pos) below len
-             when (= (aref text i) delimiter)
-             return (when (and ;; Content must not end with space
-                           (/= (aref text (1- i)) ?\s)
-                           ;; Post-condition: EOL or followed by
-                           ;; whitespace/punctuation
-                           (or (= (1+ i) len)
-                               (memq (aref text (1+ i))
-                                     '(?\s ?\t ?\n
-                                       ?\) ?\] ?\} ?\" ?' ?- ?.
-                                       ?, ?\; ?:))))
-                      (cons pos (1+ i))))))
+                 (memq (aref text (1- pos)) prisma-org--emphasis-pre))
+             (not (memq (aref text (1+ pos)) '(?\s ?\t ?\n))))
+    (cl-loop for i from (+ pos 2) below len
+             when (and (= (aref text i) delimiter)
+                       (not (memq (aref text (1- i)) '(?\s ?\t ?\n)))
+                       (or (= (1+ i) len)
+                           (memq (aref text (1+ i)) prisma-org--emphasis-post)))
+             return (cons pos (1+ i)))))
 
 (defun prisma-org--parse-bracket-link (text pos len start)
-  "Parse Org bracket link at POS in TEXT.
-Returns (node . end-pos) or nil."
-  ;; Expect [[ at pos
-  (when (and (< (+ pos 3) len)
-             (= (aref text pos) ?\[)
-             (= (aref text (1+ pos)) ?\[))
-    (let* ((target-start (+ pos 2))
-           (rest (substring text target-start))
-           ;; Find ][  or ]]
-           (desc-sep (string-match "\\]\\[" rest))
-           (close (string-match "\\]\\]" rest)))
-      (cond
-       ;; [[target][desc]]
-       ((and desc-sep close (< desc-sep close))
-        (let* ((target (substring rest 0 desc-sep))
-               (desc-start (+ desc-sep 2))
-               (desc (substring rest desc-start close))
-               (end-pos (+ target-start close 2))
-               (children (list (prisma-model-text
-                                :value desc
-                                :start (+ start target-start desc-start)
-                                :end (+ start target-start close)
-                                :source-format 'org))))
-          (cons (prisma-model-link
-                 :url target
-                 :children children
-                 :start (+ start pos)
-                 :end (+ start end-pos)
-                 :source-format 'org)
-                end-pos)))
-       ;; [[target]]
-       (close
-        (let* ((target (substring rest 0 close))
-               (end-pos (+ target-start close 2)))
-          (cons (prisma-model-link
-                 :url target
-                 :children nil
-                 :start (+ start pos)
-                 :end (+ start end-pos)
-                 :source-format 'org)
-                end-pos)))))))
+  "Return (NODE . END-POS) for the Org bracket link that [[ at POS opens.
+TEXT holds it, LEN is the length of TEXT, START offsets the positions.
+As in Org, the target holds no bracket, and the description, of one
+character or more, runs to the next \"]]\"."
+  (when-let* ((target-start (+ pos 2))
+              (target-end (string-match "[][]" text target-start))
+              ((= (aref text target-end) ?\]))
+              ((< (1+ target-end) len))
+              (target (substring text target-start target-end)))
+    (pcase (aref text (1+ target-end))
+      (?\]
+       (let ((end-pos (+ target-end 2)))
+         (cons (prisma-model-link
+                :url target
+                :children nil
+                :start (+ start pos)
+                :end (+ start end-pos)
+                :source-format 'org)
+               end-pos)))
+      (?\[
+       (when-let* ((desc-start (+ target-end 2))
+                   ((< desc-start len))
+                   (close (string-search "]]" text (1+ desc-start))))
+         (cons (prisma-model-link
+                :url target
+                :children (list (prisma-model-text
+                                 :value (substring text desc-start close)
+                                 :start (+ start desc-start)
+                                 :end (+ start close)
+                                 :source-format 'org))
+                :start (+ start pos)
+                :end (+ start close 2)
+                :source-format 'org)
+               (+ close 2)))))))
 
 (defun prisma-org--merge-text-nodes (nodes)
   "Merge consecutive text nodes in NODES."
@@ -233,19 +234,27 @@ This is the rule of `org-unescape-code-in-string'."
 
 (defun prisma-org-parse (text)
   "Parse Org TEXT and return an intermediary model AST."
-  (let* ((lines (split-string text "\n"))
-         (blocks (prisma-org--parse-blocks lines 0))
-         (len (length text)))
-    ;; Clamp children end positions - the line-based parser may
-    ;; overshoot by 1 on the last block (counting a \n that isn't there)
-    (dolist (block blocks)
-      (when (and (prisma-model-end block)
-                 (< len (prisma-model-end block)))
-        (plist-put block :end len)))
-    (prisma-model-document
-     :start 0 :end len
-     :source-format 'org
-     :children blocks)))
+  (prisma-model-document
+   :start 0 :end (length text)
+   :source-format 'org
+   :children (prisma-org--parse-blocks (split-string text "\n") 0)))
+
+(defun prisma-org--map-values (fn nodes)
+  "Return NODES with FN applied to each text, code and verbatim value."
+  (mapcar (lambda (node)
+            (if (memq (prisma-model-type node) '(text code verbatim))
+                (prisma-model-node (prisma-model-type node)
+                                   :start (prisma-model-start node)
+                                   :end (prisma-model-end node)
+                                   :source-format (prisma-model-source-format node)
+                                   :props (list :value (funcall fn (prisma-model-prop node :value))))
+              (prisma-model-node (prisma-model-type node)
+                                 :start (prisma-model-start node)
+                                 :end (prisma-model-end node)
+                                 :source-format (prisma-model-source-format node)
+                                 :children (prisma-org--map-values fn (prisma-model-children node))
+                                 :props (prisma-model-props node))))
+          nodes))
 
 (defun prisma-org--collect-block-body (lines start-i cur-pos end-regex
                                              &optional begin-regex)
@@ -309,7 +318,7 @@ that needs its own end line.  Returns plist (:body BODY-LINES :end-i I
          ;; Code block: #+begin_src ... #+end_src
          ((string-match "^#\\+begin_src\\(?: \\(.*\\)\\)?$"
                         (downcase line))
-          (let* ((lang (match-string 1 (downcase line)))
+          (let* ((lang (string-trim (or (match-string 1 line) "")))
                  (block-start cur-pos)
                  (after-begin-pos (+ cur-pos (length line) 1))
                  (collected (prisma-org--collect-block-body
@@ -324,10 +333,9 @@ that needs its own end line.  Returns plist (:body BODY-LINES :end-i I
             (setq i (plist-get collected :end-i))
             (setq cur-pos (plist-get collected :end-pos))
             (push (prisma-model-code-block
-                   :language (when (and lang (not (string-empty-p lang)))
-                               lang)
+                   :language (unless (string-empty-p lang) lang)
                    :body body
-                   :start block-start :end cur-pos
+                   :start block-start :end (1- cur-pos)
                    :source-format 'org)
                   result)))
 
@@ -345,7 +353,7 @@ that needs its own end line.  Returns plist (:body BODY-LINES :end-i I
             (setq cur-pos (plist-get collected :end-pos))
             (push (prisma-model-blockquote
                    :children inner-blocks
-                   :start block-start :end cur-pos
+                   :start block-start :end (1- cur-pos)
                    :source-format 'org)
                   result)))
 
@@ -419,23 +427,41 @@ Returns (list-node next-i next-pos)."
                        (t (replace-regexp-in-string
                            "^\\(?:- \\|[0-9]+\\. \\)" "" line))))
              (content-offset (- (length line) (length content)))
-             (children (prisma-org--parse-inlines
-                        content (+ cur-pos content-offset))))
+             (more (cl-loop for j from (1+ i) below nlines
+                            for next = (nth j lines)
+                            while (prisma-org--continuation-p next)
+                            collect next))
+             (item-end (+ cur-pos (length line)
+                          (apply #'+ (mapcar (lambda (l) (1+ (length l))) more))))
+             ;; Parsed with its indentation, so positions stay true;
+             ;; the values drop it, as Org does.
+             (children (prisma-org--map-values
+                        (lambda (value) (replace-regexp-in-string "\n[ \t]+" "\n" value))
+                        (prisma-org--parse-inlines
+                         (mapconcat #'identity (cons content more) "\n")
+                         (+ cur-pos content-offset)))))
         (push (prisma-model-list-item
                :checkbox checkbox
                :children children
                :start item-start
-               :end (+ cur-pos (length line))
+               :end item-end
                :source-format 'org)
               items)
-        (setq cur-pos (+ cur-pos (length line) 1))
-        (setq i (1+ i))))
+        (setq cur-pos (1+ item-end))
+        (setq i (+ i 1 (length more)))))
     (list (prisma-model-list
            :ordered ordered
            :children (nreverse items)
            :start list-start :end (1- cur-pos)
            :source-format 'org)
           i cur-pos)))
+
+(defun prisma-org--continuation-p (line)
+  "Return non-nil when LINE continues the text of the list item above it.
+It is indented and holds no bullet, table row or #+ line, which would
+start a block of its own."
+  (and (string-match-p "\\`[ \t]+[^ \t]" line)
+       (not (string-match-p "\\`[ \t]*\\(?:[-+*] \\|[0-9]+[.)] \\||\\|#\\+\\)" line))))
 
 (defun prisma-org--table-separator-p (line)
   "Return non-nil when LINE is an Org table hline.
@@ -525,14 +551,15 @@ the parsed cell text so the model stores logical content."
 
 (defun prisma-org--parse-table-cell (raw start end)
   "Return the `table-cell' node for RAW, the text between two pipes.
-START and END are the byte positions of RAW."
-  (let* ((lead (- (length raw) (length (string-trim-left raw))))
-         ;; Unescape "\|" -> "|" so the model stores the logical pipe
-         ;; character.
-         (unescaped (replace-regexp-in-string "\\\\|" "|" (string-trim raw))))
+START and END are the byte positions of RAW.  The values hold a pipe
+where RAW holds the escape \\|; the positions are those of RAW."
+  (let ((lead (- (length raw) (length (string-trim-left raw))))
+        (content (string-trim raw)))
     (prisma-model-table-cell
-     :children (unless (string-empty-p unescaped)
-                 (prisma-org--parse-inlines unescaped (+ start lead)))
+     :children (unless (string-empty-p content)
+                 (prisma-org--map-values
+                  (lambda (value) (string-replace "\\|" "|" value))
+                  (prisma-org--parse-inlines content (+ start lead))))
      :start start
      :end end
      :source-format 'org)))
@@ -655,7 +682,9 @@ otherwise emits an unordered \"- \" marker."
               ('checked "[X] ")
               ('unchecked "[ ] ")
               (_ ""))
-            content)))
+            ;; A line of the item past its first lines up under its text.
+            (string-replace "\n" (concat "\n" (make-string (length marker) ?\s))
+                            content))))
 
 (defun prisma-org--render-cell-content (cell)
   "Render CELL's inline children to a string (no surrounding padding).

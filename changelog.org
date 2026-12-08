@@ -11,6 +11,18 @@
 - Commit: a short new block in a long document reaches the source instead of being dropped as a parser artifact, and a structural edit keeps the source's final newline
 - =prisma-diff= reports a moved block with unchanged content as deleted and inserted, not modified
 - Property tests with the test-check package: round trips of generated documents through both formats, parsing text of any shape, convert-edit-commit cycles, Org code escaping against =org-src=; example tests the properties cover are gone, and =make deps= installs test-check
+- Org emphasis follows Org's rules: =*bold*!= and =/italic/?= are markup, =a == b= and =2 ** 3= are not, a tab inside a marker or a bracket or period before one stops it, and emphasis closes at the first marker that may close it
+- Org links: a target that holds a bracket is no link, so =[[a] b [[c][d]]= keeps its text and its one link
+- Line breaks convert: Markdown hard breaks (two trailing spaces or a backslash) and Org's =\\= at the end of a line used to turn into text and join the lines
+- A list item whose text runs on to indented lines stays one item in both formats; the second line used to become a paragraph that split the list
+- A code block keeps its whole info string through Markdown, header arguments included, and Org no longer lowercases its language (=R= stays =R=)
+- A pipe escaped inside a code span of a table cell converts, where it used to split the cell in two; Markdown =~~a ~~= stays text
+- Commit: a new paragraph whose text repeats part of another block reaches the source (it was dropped while the echo area said "committed"), and a block the other format reads back as two blocks stays byte for byte when another block changes
+- Commit: an untouched code block or quote keeps its own fences and keywords; every commit used to rewrite it in canonical form
+- An Org table of rules alone becomes a Markdown table with an empty header row; it used to vanish from the Markdown, and a commit from there deleted it from the Org source
+- Point: a region conversion keeps point on the same text through convert, commit and cancel, and the line of point keeps its place in the window
+- =prisma-diff= compares the mirror with its text at conversion, so an untouched table or empty link no longer counts as modified
+- Tests: spec.el specs of the model, a property against org-element, position properties and =make mutate= for mutante; =make deps= installs spec and mutante
 
 * 1.2.1
 - Code blocks that hold Org markup convert cleanly: Markdown -> Org puts a comma before each code line starting with =*= or =#+=, as Org itself does, and Org -> Markdown drops it, so those lines no longer become headings or close the block early
