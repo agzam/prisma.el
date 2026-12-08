@@ -3,7 +3,7 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;;; Commentary:
-;;  Unit tests for the intermediary model.  Its constructors and accessors
+;;  Unit tests for prisma-model.el.  Its constructors and accessors
 ;;  run in every parse and render, so the round-trip properties cover them.
 ;;
 ;;; Code:

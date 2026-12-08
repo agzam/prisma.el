@@ -1,14 +1,21 @@
-;;; prisma-diff.el --- AST diff algorithm -*- lexical-binding: t; package-lint-main-file: "prisma.el"; -*-
+;;; prisma-diff.el --- Compare the blocks of two documents -*- lexical-binding: t; package-lint-main-file: "prisma.el"; -*-
 ;;
 ;; Copyright (C) 2026 Ag Ibragimov
+;;
+;; Author: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;; Assisted-by: ECA:claude-opus-5
+;; Maintainer: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
+;; This file is not part of GNU Emacs.
+
 ;;; Commentary:
-;; Structural diff on the intermediary AST model.  Compares two ASTs
-;; and classifies children as unchanged, modified, inserted, or deleted.
-;; Uses content hashing for fast equality and order-preserving greedy
-;; matching.
-;;
+
+;; Compare the top-level nodes of two documents and sort them into
+;; unchanged, modified, inserted and deleted.  `prisma-diff' shows the
+;; counts for a mirror buffer.
+
 ;;; Code:
 
 (require 'cl-lib)
@@ -17,13 +24,9 @@
 ;;;; Public API
 
 (defun prisma-diff-ast (ast1 ast2)
-  "Structural diff between AST1 and AST2.
-Compares child node lists and classifies each as unchanged, modified,
-inserted, or deleted.  Return a plist:
-  :unchanged - list of (ast1-node . ast2-node) pairs
-  :modified  - list of (ast1-node . ast2-node) pairs
-  :inserted  - list of ast2-nodes
-  :deleted   - list of ast1-nodes"
+  "Compare the top-level nodes of the documents AST1 and AST2.
+Return a plist: :unchanged and :modified hold (NODE1 . NODE2) pairs,
+:inserted the nodes only AST2 has, :deleted the nodes only AST1 has."
   (prisma-diff--children
    (prisma-model-children ast1)
    (prisma-model-children ast2)))
@@ -56,7 +59,7 @@ inserted, or deleted.  Return a plist:
                       (setq min-j (1+ j))
                       (cl-return)))))
     ;; Pass 2: type-only matches for remaining nodes (modified).  Equal
-    ;; content left over from pass 1 moved; it is deleted and inserted.
+    ;; content that pass 1 left unmatched has moved: deleted and inserted.
     (let ((min-j 0))
       (dotimes (i len1)
         (unless (aref used1 i)

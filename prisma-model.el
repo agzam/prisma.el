@@ -1,13 +1,22 @@
-;;; prisma-model.el --- Intermediary AST model -*- lexical-binding: t; package-lint-main-file: "prisma.el"; -*-
+;;; prisma-model.el --- Document tree of prisma -*- lexical-binding: t; package-lint-main-file: "prisma.el"; -*-
 ;;
 ;; Copyright (C) 2026 Ag Ibragimov
+;;
+;; Author: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;; Assisted-by: ECA:claude-opus-5
+;; Maintainer: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
+;; This file is not part of GNU Emacs.
+
 ;;; Commentary:
-;; Unified AST node types shared across all parsers, renderers,
-;; and the diff/patch engines.  Every node is a plist with :type,
-;; :start, :end, :source-format, :children, and :props.
-;;
+
+;; The document tree that the Markdown and Org parsers build and the
+;; renderers write out.  A node is a plist with :type, :start, :end,
+;; :source-format, :children and :props; :start and :end are offsets
+;; into the parsed text.
+
 ;;; Code:
 
 (require 'cl-lib)
@@ -15,7 +24,7 @@
 ;;;; Core constructor
 
 (defun prisma-model-node (type &rest args)
-  "Create an AST node of TYPE.
+  "Create a model node of TYPE.
 ARGS accepts :start, :end, :source-format, :children, :props."
   (list :type type
         :start (plist-get args :start)
@@ -27,7 +36,7 @@ ARGS accepts :start, :end, :source-format, :children, :props."
 ;;;; Predicate
 
 (defun prisma-model-node-p (node)
-  "Return non-nil if NODE is a valid AST node."
+  "Return non-nil if NODE is a model node."
   (and (listp node)
        (plist-get node :type)
        t))
@@ -39,11 +48,11 @@ ARGS accepts :start, :end, :source-format, :children, :props."
   (plist-get node :type))
 
 (defun prisma-model-start (node)
-  "Return start byte position of NODE."
+  "Return the start offset of NODE in the parsed text."
   (plist-get node :start))
 
 (defun prisma-model-end (node)
-  "Return end byte position of NODE."
+  "Return the end offset of NODE in the parsed text."
   (plist-get node :end))
 
 (defun prisma-model-source-format (node)
@@ -112,12 +121,10 @@ unless the previous part already ends with two newlines."
     (apply #'concat (nreverse parts))))
 
 (defun prisma-model-table-column-widths (table render-cell-fn)
-  "Return a list of column display widths for TABLE.
-TABLE is a `table' node.  RENDER-CELL-FN renders the children of one
-`table-cell' to a string (without surrounding padding).
-Widths use `string-width' so multibyte characters count correctly.
-Skips `table-separator' children and pads ragged rows with width 0.
-A column has minimum width 1 so an empty cell still renders visibly."
+  "Return the display width of each column of the `table' node TABLE.
+RENDER-CELL-FN returns the text of a `table-cell'.  Separator rows do
+not count, a row short of cells counts 0 for the missing ones, and a
+column is at least 1 wide, so an empty cell still shows."
   (let* ((rows (cl-remove-if-not
                 (lambda (c) (eq (prisma-model-type c) 'table-row))
                 (prisma-model-children table)))

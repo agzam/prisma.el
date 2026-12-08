@@ -3,7 +3,7 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;;; Commentary:
-;; Unit tests for render-with-map and the unified commit primitives:
+;; Unit tests for the commit helpers of prisma.el: render-with-map,
 ;; scan-property-intervals, match-nodes, build-unified-replacement.
 ;; The edit properties in prisma-fixture-tests.el run patch-in-place.
 ;;
@@ -76,7 +76,7 @@
              ;; Simulate two AST nodes covering the same ranges (0-based string)
              (children (list (list :type 'paragraph :start 0 :end 3)
                              (list :type 'paragraph :start 3 :end 6)))
-             (matches (prisma--match-nodes children "AAABBB" segs)))
+             (matches (prisma--match-nodes children segs)))
         (expect (aref matches 0) :to-equal 0)
         (expect (aref matches 1) :to-equal 1))))
 
@@ -90,7 +90,7 @@
              (children (list (list :type 'paragraph :start 0 :end 3)
                              (list :type 'paragraph :start 3 :end 9)
                              (list :type 'paragraph :start 9 :end 12)))
-             (matches (prisma--match-nodes children "AAANEWNEWBBB" segs)))
+             (matches (prisma--match-nodes children segs)))
         (expect (aref matches 0) :to-equal 0)
         (expect (aref matches 1) :to-be nil) ; new content
         (expect (aref matches 2) :to-equal 1))))
@@ -104,7 +104,7 @@
       (let* ((segs (prisma--scan-property-intervals))
              (children (list (list :type 'paragraph :start 0 :end 3)
                              (list :type 'paragraph :start 3 :end 6)))
-             (matches (prisma--match-nodes children "AAABBB" segs)))
+             (matches (prisma--match-nodes children segs)))
         ;; Both should be nil (conflict)
         (expect (aref matches 0) :to-be nil)
         (expect (aref matches 1) :to-be nil))))
@@ -119,7 +119,7 @@
              ;; One node spanning across properties 0 and 1
              (children (list (list :type 'paragraph :start 0 :end 4)
                              (list :type 'paragraph :start 4 :end 6)))
-             (matches (prisma--match-nodes children "AAABBB" segs)))
+             (matches (prisma--match-nodes children segs)))
         ;; First node has mixed properties -> nil
         (expect (aref matches 0) :to-be nil)
         (expect (aref matches 1) :to-equal 2)))))
@@ -163,14 +163,14 @@ RUNS holds (START END IDX) triples in buffer positions."
   (it "gives a node whose text lost its index the one index left over"
     (let ((segs (prisma-test-segments "AAANEWCCC" '(1 4 0) '(7 10 2)))
           (nodes (prisma-test-nodes '(0 . 3) '(3 . 6) '(6 . 9))))
-      (expect (prisma--match-nodes nodes "" segs 3) :to-equal [0 1 2])
-      (expect (prisma--match-nodes nodes "" segs) :to-equal [0 nil 2])
-      (expect (prisma--match-nodes nodes "" segs 4) :to-equal [0 nil 2])))
+      (expect (prisma--match-nodes nodes segs 3) :to-equal [0 1 2])
+      (expect (prisma--match-nodes nodes segs) :to-equal [0 nil 2])
+      (expect (prisma--match-nodes nodes segs 4) :to-equal [0 nil 2])))
 
   (it "fills no gap when the indices would go out of order"
     (let ((segs (prisma-test-segments "NEWBBBNEW" '(4 7 0)))
           (nodes (prisma-test-nodes '(0 . 3) '(3 . 6) '(6 . 9))))
-      (expect (prisma--match-nodes nodes "" segs 3) :to-equal [nil 0 nil]))))
+      (expect (prisma--match-nodes nodes segs 3) :to-equal [nil 0 nil]))))
 
 (describe "prisma--patchable-p"
 

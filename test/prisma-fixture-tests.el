@@ -488,6 +488,13 @@ Each entry is a plist with :name, :source, :edits and :expected.")
     (prisma-fixture-with-source #'org-mode "* a"
       (expect (with-current-buffer (prisma-convert) major-mode) :to-be 'markdown-mode)))
 
+  (it "convert opens Markdown in text-mode when markdown-mode is not installed"
+    (cl-letf (((symbol-function 'markdown-mode) nil))
+      (prisma-fixture-with-source #'org-mode "* a"
+        (expect (with-current-buffer (prisma-convert)
+                  (list major-mode prisma-mirror-mode (buffer-string)))
+                :to-equal '(text-mode t "# a")))))
+
   (it "convert replaces a stale mirror, even a read-only one"
     (prisma-fixture-with-source #'markdown-mode "# a"
       (with-current-buffer (get-buffer-create (format "*prisma:%s:org*" (buffer-name)))
@@ -644,13 +651,21 @@ Each entry is a plist with :name, :source, :edits and :expected.")
       (let ((name (buffer-name)))
         (prisma-convert)
         (expect (prisma-fixture--header)
-                :to-equal (format " Prisma: markdown -> org  [%s]  │ C-c C-c commit │ C-c C-k cancel │ C-c C-p C-d diff"
+                :to-equal (format " Prisma: markdown -> org  [%s]  │ C-c C-c commit │ C-c C-k cancel"
                                   name))))
     (with-temp-buffer
       (prisma-mirror-mode 1)
       (expect (prisma-fixture--header)
-              :to-equal " Prisma: ? -> ?  │ C-c C-c commit │ C-c C-k cancel │ C-c C-p C-d diff"))
-    (expect (prisma--key-for 'prisma-convert) :to-equal "???")))
+              :to-equal " Prisma: ? -> ?  │ C-c C-c commit │ C-c C-k cancel"))
+    (expect (prisma--key-for 'prisma-convert) :to-equal "???"))
+
+  (it "leaves C-c C-p, the previous heading, to Org and markdown-mode"
+    (dolist (mode '(org-mode markdown-mode))
+      (with-temp-buffer
+        (funcall mode)
+        (let ((binding (key-binding (kbd "C-c C-p"))))
+          (prisma-mirror-mode 1)
+          (expect (key-binding (kbd "C-c C-p")) :to-be binding))))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))

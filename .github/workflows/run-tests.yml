@@ -53,3 +53,9 @@ jobs:
 
       - name: Check byte-compilation
         run: make check-compile
+
+      - name: Run package-lint
+        run: make lint
+
+      - name: Run checkdoc
+        run: make checkdoc

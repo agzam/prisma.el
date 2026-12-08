@@ -1,54 +1,51 @@
-#+TITLE: El Prisma
+#+TITLE: prisma.el
 [[https://github.com/agzam/prisma.el/actions/workflows/run-tests.yml][https://github.com/agzam/prisma.el/actions/workflows/run-tests.yml/badge.svg]]
 
-Same content, different spectrum.
-
-* Status: no longer strictly experimental
-Until very recently I considered this unit to remain somewhat experimental, and I'd still suggest to apply caution when editing large and important documents; The nature of structural diffing is a fundamentally difficult problem to solve deterministically and predictably - changing just a single character in one place, and then inducing automatic conversion to a different format inevitably may lead to unwanted changes someplace else in the document. Org-mode files are innately of a tree structure, while Markdown never imposes any structure at all. In addition, there are many different flavors and conventions around Markdown. If you ever notice weird and undesired behavior, please consider filing a bug, comprehensive as you can possibly describe it.
-
-* Seamless conversion and editing
-
-Open a Markdown file, run =prisma-convert=, and you're editing in Org mode. Rearrange headings with =org-metaup=, restructure lists, refactor content - use the full power of Org. When done, =C-c C-c= commits your changes back. The source Markdown updates surgically: only the regions you touched change, everything else stays byte-identical.
-
-Works the other way too - convert Org to Markdown when you need GitHub-flavored output.
-
-Currently supported: Markdown (GFM) <-> Org
-
-* How it works
-
-Prisma builds a render map during conversion that tracks which source AST node produced which region of mirror text. On commit, it text-diffs the mirror (before vs after your edits), identifies the affected source nodes, re-parses just those regions, and patches them back. Unchanged regions - tables, code blocks, links, metadata - pass through untouched.
-
-This is not Pandoc. There is no whole-document re-serialization, no normalization, no lost formatting. Format-specific constructs with no target equivalent pass through as literal text and round-trip verbatim.
+Edit a Markdown buffer in Org mode, or an Org buffer in Markdown mode, then write the edits back. prisma rewrites only the blocks you changed and leaves the rest of the original as it was.
 
 * Usage
 
-#+begin_src emacs-lisp
-;; In a Markdown buffer:
-M-x prisma-convert       ; opens Org mirror, cursor on same heading
+In a Markdown buffer, run =M-x prisma-convert=. A mirror buffer opens with the same text in Org mode, point on the same text. Edit it as Org: move headings with =org-metaup=, restructure lists, edit tables. Then:
 
-;; Edit freely - rearrange, refactor, restructure:
-C-c C-c                  ; commit changes back to source
-C-c C-k                  ; cancel, discard mirror
-C-c C-p C-d              ; preview diff before committing
-#+end_src
+- =C-c C-c= (=prisma-commit=) writes the edits back to the Markdown buffer.
+- =C-c C-k= (=prisma-cancel=) closes the mirror and leaves the Markdown as it was.
+- =M-x prisma-diff= counts the blocks you modified, inserted and deleted so far.
 
-Region conversion: select a region before converting to work on just a section.
+In an Org buffer, =prisma-convert= opens a Markdown mirror instead. With an active region, it converts only the region.
 
-* Copying between formats
+* Pasting between formats
 
 #+begin_src emacs-lisp
 (prisma-yank-mode 1)
 #+end_src
 
-A kill remembers the markup format of the buffer it came from. Paste it into a buffer of the other format and it arrives converted - Markdown copied into an Org buffer lands as Org, Org copied into a Markdown buffer lands as Markdown. Kills from anywhere else, and pastes into anything but Org and Markdown, are untouched.
+A kill remembers the format of the buffer it came from. Yank it into a buffer of the other format and it arrives converted: Markdown arrives in an Org buffer as Org, and Org arrives in a Markdown buffer as Markdown. Kills from other buffers, and yanks into other buffers, stay as they are. The mode works on the kill ring itself, so =yank=, =yank-pop= and Evil's =p= and =P= all convert.
 
-It works on the kill ring itself, so =yank=, =yank-pop= and Evil's =p= and =P= all go through it. A bare =C-u= before the paste inserts the kill unchanged; so does binding =prisma-yank-inhibit= around a paste. If conversion fails, the kill is pasted as-is and the error goes to the echo area.
+To paste a kill unconverted, press =C-u= before the paste command, or bind =prisma-yank-inhibit= to non-nil around it. When a conversion fails, the kill is pasted as it is and the echo area shows the error.
 
-* Prerequisites
+* Installation
 
-Emacs 29.1+ with tree-sitter support. Compiled grammars for =markdown= and =markdown-inline= (from [[https://github.com/tree-sitter-grammars/tree-sitter-markdown][tree-sitter-grammars/tree-sitter-markdown]]).
+#+begin_src emacs-lisp
+(package-vc-install "https://github.com/agzam/prisma.el")
+#+end_src
 
-Missing grammars are reported with a clear error; =M-x prisma-md-install-grammars= builds and installs both (requires git and a C compiler). Note that grammar libraries are tied to the Emacs tree-sitter ABI - after a major Emacs upgrade you may need to run it again.
+prisma needs Emacs 29.1 or newer, built with tree-sitter support. Markdown buffers are the buffers in =markdown-mode= or =gfm-mode=, from the markdown-mode package.
+
+The Markdown parser needs the tree-sitter grammars =markdown= and =markdown-inline= from [[https://github.com/tree-sitter-grammars/tree-sitter-markdown][tree-sitter-grammars/tree-sitter-markdown]]. =M-x prisma-md-install-grammars= builds and installs both; it needs git and a C compiler. A grammar works with one tree-sitter ABI of Emacs, so after a major Emacs upgrade you may need to run it again.
+
+* Status
+
+prisma is no longer experimental, but take care with large and important documents. Org is a tree and Markdown is a flat list of blocks with many dialects, so an edit in one place can now and then change text somewhere else. Keep such documents under version control. When prisma does something wrong, please open an issue with the text that shows it.
+
+Markdown and Org do not share every construct. A construct with no counterpart in the other format passes through as plain text and comes back unchanged.
+
+* Similar packages
+
+- [[https://github.com/larstvei/ox-gfm][ox-gfm]] and [[https://github.com/a-fent/ox-pandoc][ox-pandoc]] export Org to Markdown. The export goes one way and writes the whole document again.
+- [[https://joostkremers.github.io/pandoc-mode/][pandoc-mode]] converts whole documents between many formats with Pandoc.
+- [[https://github.com/Fanael/edit-indirect][edit-indirect]] edits a region in a separate buffer, in another major mode, without converting it.
+
+prisma converts both ways, and a commit changes only the blocks you edited.
 
 * License
 

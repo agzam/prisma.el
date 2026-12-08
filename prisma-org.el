@@ -1,13 +1,21 @@
-;;; prisma-org.el --- Org parser and renderer -*- lexical-binding: t; package-lint-main-file: "prisma.el"; -*-
+;;; prisma-org.el --- Org parser and renderer of prisma -*- lexical-binding: t; package-lint-main-file: "prisma.el"; -*-
 ;;
 ;; Copyright (C) 2026 Ag Ibragimov
+;;
+;; Author: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;; Assisted-by: ECA:claude-opus-5
+;; Maintainer: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
+;; This file is not part of GNU Emacs.
+
 ;;; Commentary:
-;; Org format parser and renderer for the intermediary model.
-;; Block structure parsed with regex; inline content parsed with
-;; hand-written recursive descent respecting Org emphasis rules.
-;;
+
+;; Read Org into the document tree of prisma-model.el, and write the
+;; tree back out as Org.  Blocks are found line by line with regexps;
+;; emphasis and links follow the rules of Org itself.
+
 ;;; Code:
 
 (require 'cl-lib)
@@ -16,8 +24,8 @@
 ;;;; Inline parser
 
 (defun prisma-org--parse-inlines (text start)
-  "Parse inline Org content from TEXT starting at byte offset START.
-Returns list of model nodes."
+  "Parse the inline Org markup of TEXT into a list of model nodes.
+START is the offset of TEXT in the document."
   (let ((pos 0)
         (len (length text))
         (nodes nil))
@@ -145,10 +153,9 @@ Returns list of model nodes."
 
 (defun prisma-org--delimited-span (text pos delimiter len)
   "Return (POS . END) for the DELIMITER span at POS in TEXT, or nil.
-LEN is the length of TEXT and END is one past the closing delimiter.
-The rules are those of `org-element--parse-generic-emphasis': content of
-one or more characters, not blank at either end, closed by the first
-delimiter that EOL or a post character follows."
+LEN is the length of TEXT, and END is one past the closing delimiter.
+As in Org, the content neither starts nor ends with a blank, and the first
+delimiter at the end or before a `prisma-org--emphasis-post' char closes it."
   (when (and (< (+ pos 2) len)
              (= (aref text pos) delimiter)
              (or (= pos 0)
@@ -233,7 +240,7 @@ This is the rule of `org-unescape-code-in-string'."
 ;;;; Block-level parser
 
 (defun prisma-org-parse (text)
-  "Parse Org TEXT and return an intermediary model AST."
+  "Parse Org TEXT into a document tree."
   (prisma-model-document
    :start 0 :end (length text)
    :source-format 'org
@@ -258,11 +265,10 @@ This is the rule of `org-unescape-code-in-string'."
 
 (defun prisma-org--collect-block-body (lines start-i cur-pos end-regex
                                              &optional begin-regex)
-  "Collect body lines from LINES at START-I (byte CUR-POS) until END-REGEX matches.
-The matching line (compared against its downcase) is consumed but not
-included in the body.  A line matching BEGIN-REGEX opens a nested block
-that needs its own end line.  Returns plist (:body BODY-LINES :end-i I
-:end-pos POS).  If END-REGEX never matches, BODY-LINES runs to the end."
+  "Collect LINES from START-I, at offset CUR-POS, up to the end line.
+The end line matches END-REGEX downcased and is not in the returned
+\\(:body LINES :end-i I :end-pos POS); without it the body runs to the end.
+A line matching BEGIN-REGEX opens a nested block with its own end line."
   (cl-loop with pos = cur-pos
            with body = nil
            with depth = 0
@@ -284,7 +290,7 @@ that needs its own end line.  Returns plist (:body BODY-LINES :end-i I
                                 :end-pos pos)))
 
 (defun prisma-org--parse-blocks (lines pos)
-  "Parse LINES into block-level model nodes.  POS is byte offset."
+  "Parse LINES into block-level model nodes.  POS is the offset of LINES."
   (let ((result nil)
         (i 0)
         (nlines (length lines))
@@ -393,7 +399,7 @@ that needs its own end line.  Returns plist (:body BODY-LINES :end-i I
     (nreverse result)))
 
 (defun prisma-org--parse-list (lines start-i pos)
-  "Parse a list starting at START-I in LINES at byte POS.
+  "Parse a list starting at START-I in LINES at offset POS.
 Returns (list-node next-i next-pos)."
   (let ((items nil)
         (i start-i)
@@ -472,7 +478,7 @@ opening and closing pipes (and contains at least one `-')."
        (string-match-p "-" line)))
 
 (defun prisma-org--parse-table (lines start-i pos)
-  "Parse an Org table starting at LINES[START-I] at byte POS.
+  "Parse an Org table starting at LINES[START-I] at offset POS.
 Returns (table-node next-i next-pos)."
   (let ((rows nil)
         (i start-i)
@@ -515,12 +521,9 @@ A `|' preceded by an odd run of `\\\\' chars is treated as escaped."
     found))
 
 (defun prisma-org--parse-table-row (line pos)
-  "Parse Org table data row LINE starting at byte POS.
-Returns a `table-row' node with `table-cell' children whose inline
-content is parsed via `prisma-org--parse-inlines'.  Pipes preceded
-by an odd number of backslashes are treated as literal characters
-inside the cell, not separators; the backslash is then stripped from
-the parsed cell text so the model stores logical content."
+  "Parse the Org table row LINE, at offset POS, into a `table-row'.
+A pipe after an odd number of backslashes is text of the cell, not a
+separator."
   (let* ((line-start pos)
          (line-end (+ pos (length line)))
          (first-pipe (prisma-org--find-cell-pipe line 0))
@@ -551,7 +554,7 @@ the parsed cell text so the model stores logical content."
 
 (defun prisma-org--parse-table-cell (raw start end)
   "Return the `table-cell' node for RAW, the text between two pipes.
-START and END are the byte positions of RAW.  The values hold a pipe
+START and END are the positions of RAW.  The values hold a pipe
 where RAW holds the escape \\|; the positions are those of RAW."
   (let ((lead (- (length raw) (length (string-trim-left raw))))
         (content (string-trim raw)))
@@ -565,10 +568,10 @@ where RAW holds the escape \\|; the positions are those of RAW."
      :source-format 'org)))
 
 (defun prisma-org--parse-paragraph (lines start-i pos)
-  "Parse a paragraph starting at START-I in LINES at byte POS.
-Collects the first line and the non-blank, non-structural lines after it,
-so a line no other block takes, such as a stray #+end_src, still moves on.
-Returns (paragraph-node next-i next-pos)."
+  "Parse a paragraph starting at START-I in LINES at offset POS.
+It takes the first line, whatever it holds, so a line no block takes,
+such as a stray #+end_src, cannot stall the parser; then each line up to
+a blank or structural one.  Returns (paragraph-node next-i next-pos)."
   (let ((para-lines nil)
         (i start-i)
         (nlines (length lines))
@@ -652,7 +655,7 @@ Returns (paragraph-node next-i next-pos)."
            (prisma-org--render-children node)))))
 
 (defun prisma-org--render-blocks (nodes)
-  "Render block-level NODES with proper inter-block spacing."
+  "Render block-level NODES, separated by blank lines."
   (prisma-model-render-blocks nodes #'prisma-org--render-node))
 
 (defun prisma-org--render-children (node)
@@ -682,7 +685,7 @@ otherwise emits an unordered \"- \" marker."
               ('checked "[X] ")
               ('unchecked "[ ] ")
               (_ ""))
-            ;; A line of the item past its first lines up under its text.
+            ;; Indent the later lines of the item under its text.
             (string-replace "\n" (concat "\n" (make-string (length marker) ?\s))
                             content))))
 

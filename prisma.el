@@ -1,53 +1,45 @@
-;;; prisma.el --- Format conversion with lossless round-trips -*- lexical-binding: t; -*-
+;;; prisma.el --- Edit Markdown as Org and Org as Markdown -*- lexical-binding: t; -*-
 ;;
 ;; Copyright (C) 2026 Ag Ibragimov
 ;;
 ;; Author: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;; Assisted-by: ECA:claude-opus-5
 ;; Maintainer: Ag Ibragimov <agzam.ibragimov@gmail.com>
 ;; Created: May 09, 2026
 ;; Version: 1.2.1
-;; Keywords: tools convenience
+;; Keywords: text outlines convenience
 ;; Homepage: https://github.com/agzam/prisma.el
 ;; Package-Requires: ((emacs "29.1"))
 ;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;; This file is not part of GNU Emacs.
-;;
+
 ;;; Commentary:
-;;
-;; Prisma - same content, different spectrum.
-;;
-;; Convert buffer content between formats (Markdown<->Org) while
-;; preserving lossless round-trips.  Creates mirror buffers for
-;; editing in a preferred format with explicit commit/cancel workflow.
-;;
+
+;; Edit a Markdown buffer in Org mode, or an Org buffer in Markdown.
+;; M-x prisma-convert opens the buffer, or the region, in the other
+;; format.  C-c C-c there writes the edits back and leaves the rest of
+;; the source as it was.  `prisma-yank-mode' converts kills on paste.
+
 ;;; Code:
 
+(require 'cl-lib)
+(require 'prisma-model)
+
 (defgroup prisma nil
-  "Format conversion with lossless round-trips."
+  "Edit Markdown as Org and Org as Markdown."
   :group 'tools
   :prefix "prisma-")
 
+;; The parsers and renderers load on first use.
 (declare-function prisma-md-parse "prisma-md")
 (declare-function prisma-md-render "prisma-md")
 (declare-function prisma-org-parse "prisma-org")
 (declare-function prisma-org-render "prisma-org")
 (declare-function prisma-diff-ast "prisma-diff")
-(declare-function prisma-model-children "prisma-model")
-(declare-function prisma-model-start "prisma-model")
-(declare-function prisma-model-end "prisma-model")
 (declare-function prisma-md--render-node "prisma-md")
 (declare-function prisma-org--render-node "prisma-org")
-
-;;;; Customization
-
-(defcustom prisma-default-targets
-  '((markdown-mode . org)
-    (gfm-mode . org))
-  "Alist mapping source major mode to default target format symbol."
-  :type '(alist :key-type symbol :value-type symbol)
-  :group 'prisma)
 
 ;;;; Internal variables
 
@@ -74,7 +66,7 @@
 
 (defvar-local prisma--render-map nil
   "List of (NODE-INDEX SOURCE-NODE MIRROR-START MIRROR-END).
-Maps each source AST node to its byte range in the rendered mirror text.")
+Maps each top-level source node to its range in the mirror text.")
 
 (defvar-local prisma--region-bounds nil
   "When non-nil, (START . END) buffer positions of the converted region.
@@ -106,17 +98,19 @@ Indexed by render-map node index.")
     (_ nil)))
 
 (defun prisma--major-mode-for-format (format)
-  "Return the major mode function for FORMAT."
+  "Return the major mode function for FORMAT.
+Markdown falls back to `text-mode' when `markdown-mode' is not installed."
   (pcase format
     ('org 'org-mode)
-    ('markdown 'markdown-mode)
+    ('markdown (if (fboundp 'markdown-mode) 'markdown-mode 'text-mode))
     (_ 'fundamental-mode)))
 
 ;;;; Public API
 
-(defun prisma-parse (format text &optional _start)
-  "Parse TEXT in FORMAT, return intermediary model AST.
-FORMAT is a symbol: `markdown', `org'."
+(defun prisma-parse (format text)
+  "Parse TEXT, written in FORMAT, into a document tree.
+FORMAT is `markdown' or `org'.  The tree is made of the nodes of
+prisma-model.el."
   (pcase format
     ('markdown
      (require 'prisma-md)
@@ -127,8 +121,8 @@ FORMAT is a symbol: `markdown', `org'."
     (_ (error "Prisma: unsupported parse format: %s" format))))
 
 (defun prisma-render (format ast)
-  "Render AST to FORMAT, return string.
-FORMAT is a symbol: `org', `markdown'."
+  "Return the text of the document tree AST, written in FORMAT.
+FORMAT is `markdown' or `org'."
   (pcase format
     ('org
      (require 'prisma-org)
@@ -176,7 +170,7 @@ RENDER-MAP is a list of (INDEX SOURCE-NODE MIRROR-START MIRROR-END)."
      (prisma-md--render-node node))
     (_ (error "Prisma: unsupported render format: %s" format))))
 
-;;;; Unified commit: re-parse + property-matching
+;;;; Commit
 
 (defun prisma--scan-property-intervals ()
   "Scan current buffer for `prisma-node-idx' property intervals.
@@ -199,16 +193,11 @@ Return list of (BUF-START BUF-END NODE-IDX-OR-NIL)."
                           (and si (< ss (1+ ne)) (< (1+ ns) se) si))
                         segments))))
 
-(defun prisma--match-nodes (new-children _mirror-text segments
-                                             &optional num-old-nodes)
-  "Match NEW-CHILDREN to original nodes via text-property hints.
-NEW-CHILDREN: AST nodes from re-parsing the edited mirror.
-_MIRROR-TEXT: unused, kept for API symmetry with build-unified-replacement.
-SEGMENTS: property intervals from `prisma--scan-property-intervals'.
-NUM-OLD-NODES: when non-nil, total count of original nodes.
-  Used for positional gap-fill when properties were wiped by edits.
-Returns a vector parallel to NEW-CHILDREN where each element is
-the old node-idx (integer) if matched, or nil."
+(defun prisma--match-nodes (new-children segments &optional num-old-nodes)
+  "Return a vector with the old node index of each of NEW-CHILDREN, or nil.
+SEGMENTS are the intervals of `prisma--scan-property-intervals'.  When
+NUM-OLD-NODES equals the count of NEW-CHILDREN, unmatched nodes take the
+unclaimed old indices in order, if the result keeps increasing."
   (let* ((n (length new-children))
          (matches (make-vector n nil))
          (claim-map (make-hash-table :test 'eql)))
@@ -231,10 +220,8 @@ the old node-idx (integer) if matched, or nil."
            (puthash idx :conflict claim-map))
           (:conflict
            (aset matches i nil))))
-    ;; Phase 3: positional gap-fill.  When num-old-nodes is known and
-    ;; equals n, fill unmatched slots with unclaimed old indices.
-    ;; This handles the common case where replace-match wiped text
-    ;; properties on the edited node(s).
+    ;; Phase 3: text that an edit replaced has lost its index.  While the
+    ;; node count is the same, unmatched nodes take the unclaimed indices.
     (when (and num-old-nodes (= n num-old-nodes))
       (let ((claimed (make-hash-table :test 'eql)))
         (cl-loop for i from 0 below n
@@ -265,9 +252,8 @@ the old node-idx (integer) if matched, or nil."
     matches))
 
 (defun prisma--same-structure-p (matches num-old-nodes)
-  "Return t when MATCHES is an identity mapping of length NUM-OLD-NODES.
-Same node count, same order, every new node maps to its corresponding
-original - the edit preserved document structure."
+  "Return t when MATCHES pairs each of NUM-OLD-NODES nodes with itself.
+That is, the edits kept the number and the order of the top-level nodes."
   (and (= (length matches) num-old-nodes)
        (cl-loop for i from 0 below num-old-nodes
                 always (eql (aref matches i) i))))
@@ -275,10 +261,10 @@ original - the edit preserved document structure."
 (defun prisma--patchable-p (matches num-old-nodes
                                        new-children new-mirror mirror-texts
                                        segments)
-  "Return t when patching keeps every edit, given MATCHES of NEW-CHILDREN.
-Each of the NUM-OLD-NODES old nodes needs one new node matched to it, or
-else to read back unchanged as new nodes that carry its index alone in
-SEGMENTS, their text in NEW-MIRROR the same as in MIRROR-TEXTS."
+  "Return t when patching the source in place would lose no edit.
+MATCHES maps NEW-CHILDREN to the NUM-OLD-NODES old nodes.  Each old node
+needs one matched new node, or new nodes that carry its index alone in
+SEGMENTS and whose text in NEW-MIRROR equals its text in MIRROR-TEXTS."
   (let* ((keys (cl-loop for node in new-children
                         for i from 0
                         collect (or (aref matches i)
@@ -293,7 +279,7 @@ SEGMENTS, their text in NEW-MIRROR the same as in MIRROR-TEXTS."
             (let ((own (seq-filter (lambda (key) (eql idx (if (consp key) (car key) key)))
                                    keys)))
               (or (equal own (list idx))
-                  ;; A parser artifact: patching keeps its source bytes.
+                  ;; The parser split the old node, but its text is unchanged.
                   (and (seq-every-p #'consp own)
                        (equal (string-trim (prisma--run-text idx segments new-mirror))
                               (string-trim (aref mirror-texts idx)))))))
@@ -308,15 +294,10 @@ SEGMENTS, their text in NEW-MIRROR the same as in MIRROR-TEXTS."
 (defun prisma--patch-in-place
     (source-text render-map matches new-children new-mirror
      mirror-texts source-fmt target-fmt)
-  "Patch SOURCE-TEXT in place, replacing only changed byte ranges.
-For patchable edits (monotonic matches) each matched new node maps to
-an original from RENDER-MAP.  Only nodes whose mirror text changed get
-re-rendered and spliced into SOURCE-TEXT at the original byte range.
-Unmatched new-children (nil in MATCHES) are skipped - they have no
-source byte range.  Everything else stays byte-identical.
-NEW-CHILDREN comes from re-parsing NEW-MIRROR; the per-node texts of
-the original mirror are in MIRROR-TEXTS.  SOURCE-FMT and TARGET-FMT
-are the round-trip formats."
+  "Return SOURCE-TEXT with the edited nodes rewritten in place.
+MATCHES pairs NEW-CHILDREN, parsed from NEW-MIRROR, with the nodes of
+RENDER-MAP.  A node whose text differs from its entry in MIRROR-TEXTS
+converts from TARGET-FMT to SOURCE-FMT; the rest of the text stays."
   (let ((ops nil))
     (cl-loop
      for node in new-children
@@ -334,7 +315,7 @@ are the round-trip formats."
                    (rendered (prisma-render
                               source-fmt
                               (prisma-parse target-fmt cur-text)))
-                   ;; Preserve trailing-newline pattern from original
+                   ;; Keep the trailing newlines of the original
                    (orig-trail (if (string-match "\n+\\'" orig-slice)
                                    (match-string 0 orig-slice)
                                  ""))
@@ -363,15 +344,10 @@ are the round-trip formats."
     (new-children mirror-text matches
      source-texts mirror-texts source-fmt target-fmt
      &optional source-text render-map)
-  "Build complete replacement source text via the unified algorithm.
-For each node in NEW-CHILDREN: if it MATCHES an old node and its byte
-range in MIRROR-TEXT is unchanged (compared against MIRROR-TEXTS),
-emit the original source bytes from SOURCE-TEXTS (perfect fidelity).
-Otherwise re-parse the slice of MIRROR-TEXT for that node and render
-to source format (round-trip TARGET-FMT -> SOURCE-FMT).
-When SOURCE-TEXT and RENDER-MAP are provided, inter-block whitespace
-from the original source is preserved between consecutive matched
-unchanged nodes.  Return the assembled source string."
+  "Return the source rebuilt from NEW-CHILDREN, the nodes of MIRROR-TEXT.
+An unchanged node, per MATCHES and MIRROR-TEXTS, takes its SOURCE-TEXTS
+entry; others convert from TARGET-FMT to SOURCE-FMT.  With SOURCE-TEXT
+and RENDER-MAP, unchanged neighbors keep the gap they had."
   (let (parts)
     (cl-loop
      for node in new-children
@@ -384,15 +360,13 @@ unchanged nodes.  Return the assembled source string."
                 (if (and old-idx
                          (< old-idx (length mirror-texts))
                          (string= cur-text (aref mirror-texts old-idx)))
-                    ;; Unchanged node: use original source bytes
+                    ;; Unchanged node: its original source text
                     (aref source-texts old-idx)
-                  ;; Changed or new: round-trip through AST
-                  (let* ((parsed (prisma-parse target-fmt cur-text))
-                         (rendered (prisma-render source-fmt parsed)))
-                    rendered))))
+                  ;; Changed or new node: converted back to the source format
+                  (prisma-render source-fmt (prisma-parse target-fmt cur-text)))))
           (push part parts)))
     (setq parts (nreverse parts))
-    ;; Build source-node lookup for inter-block whitespace
+    ;; Source nodes by index, for the gaps between blocks
     (let ((src-nodes (when render-map
                        (let ((v (make-vector (length render-map) nil)))
                          (dolist (entry render-map)
@@ -405,7 +379,7 @@ unchanged nodes.  Return the assembled source string."
         (cl-loop
          for i from 0 below (length trimmed)
          do (push (nth i trimmed) result-parts)
-         ;; Determine inter-block separator
+         ;; The separator before the next block
          when (< i (1- (length trimmed)))
          do (let* ((cur-idx (aref matches i))
                    (next-idx (when (< (1+ i) (length matches))
@@ -423,11 +397,8 @@ unchanged nodes.  Return the assembled source string."
                                          (aref src-nodes cur-idx)))
                                (start-next (prisma-model-start
                                             (aref src-nodes next-idx)))
-                               ;; Account for trailing newlines stripped
-                               ;; from the current part.  The source node
-                               ;; text includes them, but we trimmed
-                               ;; parts above, so the separator must
-                               ;; carry them.
+                               ;; The parts lost their trailing newlines, so
+                               ;; the separator starts where the text ends.
                                (src-cur-text
                                 (substring source-text
                                            (prisma-model-start
@@ -494,12 +465,14 @@ a proportional offset within that node."
 
 ;;;###autoload
 (defun prisma-convert (&optional target-format)
-  "Convert current buffer (or region) to TARGET-FORMAT in a mirror buffer.
-When a region is active, converts only the selected region."
+  "Open the current buffer, or the active region, in a mirror buffer.
+The mirror holds the text in TARGET-FORMAT, by default the other format:
+Org for Markdown, Markdown for Org.  Edit it there, then commit with
+\\<prisma-mirror-mode-map>\\[prisma-commit] or cancel with \\[prisma-cancel]."
   (interactive)
   (let* ((source-buf (current-buffer))
          (source-fmt (or (prisma--detect-source-format)
-                         (error "Prisma: cannot detect source format")))
+                         (error "Prisma: this buffer is neither Markdown nor Org")))
          (target-fmt (or target-format
                          (prisma--target-for-source source-fmt)
                          (error "Prisma: no target for %s" source-fmt)))
@@ -522,7 +495,7 @@ When a region is active, converts only the selected region."
            (target-pos (prisma--map-position
                         source-pos
                         (prisma-model-children source-ast)
-                        ;; Synthetic nodes with mirror byte positions
+                        ;; Stand-in nodes that only hold mirror positions
                         (mapcar (lambda (entry)
                                   (list :type 'mirror-pos
                                         :start (nth 2 entry)
@@ -532,9 +505,9 @@ When a region is active, converts only the selected region."
         (let ((inhibit-read-only t))
           (erase-buffer)
           (insert rendered)
-          ;; Tag each region with source node index. Properties travel
-          ;; with text through kill/yank and org-metaup/down, so commit
-          ;; can always map mirror regions back to source nodes.
+          ;; Tag the text of each node with its index.  The property moves
+          ;; with the text through kill, yank and `org-metaup', so commit
+          ;; can find the source node of moved text.
           (dolist (entry render-map)
             (let ((idx (nth 0 entry))
                   (mstart (nth 2 entry))
@@ -579,9 +552,9 @@ When a region is active, converts only the selected region."
   "When non-nil, skip `kill-buffer' confirmation in mirror mode.")
 
 (defun prisma-commit ()
-  "Commit mirror edits back to source via unified re-parse + property-match.
-Re-parses the entire mirror, matches new AST nodes to originals via
-text properties, emits original source bytes for unchanged nodes."
+  "Write the edits of this mirror buffer back to its source buffer.
+Only the blocks you changed are rewritten in the source; the rest of it
+stays as it was.  Then kill the mirror and go back to the source."
   (interactive)
   (unless prisma-mirror-mode
     (error "Prisma: not in a mirror buffer"))
@@ -624,13 +597,12 @@ text properties, emits original source bytes for unchanged nodes."
           (goto-char (prisma--source-point target-pos region-bounds))
           (when win-offset (recenter win-offset))
           (message "prisma: no changes to commit"))
-      ;; Unified commit: re-parse mirror, match nodes, build replacement
+      ;; Parse the mirror again, match its nodes to the source nodes, rebuild
       (let* ((segments (prisma--scan-property-intervals))
              (new-ast (prisma-parse target-fmt new-mirror))
              (new-children (prisma-model-children new-ast))
              (matches (prisma--match-nodes
-                       new-children new-mirror segments
-                       (length mirror-texts)))
+                       new-children segments (length mirror-texts)))
              (same-structure (or (prisma--same-structure-p
                                   matches (length mirror-texts))
                                  (prisma--patchable-p
@@ -658,9 +630,8 @@ text properties, emits original source bytes for unchanged nodes."
                                                   (prisma-model-start node)
                                                   (prisma-model-end node))
                                        (aref mirror-texts old-idx)))))))
-        ;; Data loss safeguard (reassembly path only; patch-in-place
-        ;; legitimately returns source-text unchanged when only inter-
-        ;; block mirror whitespace was edited)
+        ;; A rebuild that gives back the source unchanged has lost the edits.
+        ;; A patch in place may, when only blank lines between blocks changed.
         (when (and (not same-structure)
                    (string= patched source-text))
           (error "Prisma: edits detected in mirror but patch produced \
@@ -683,7 +654,7 @@ Please report this as a bug"))
         (message "prisma: committed %d change(s)" nchanged)))))
 
 (defun prisma-cancel ()
-  "Cancel conversion, kill mirror buffer without changing source."
+  "Kill this mirror buffer and go back to its source, unchanged."
   (interactive)
   (unless prisma-mirror-mode
     (error "Prisma: not in a mirror buffer"))
@@ -724,15 +695,15 @@ REGION-BOUNDS, when non-nil, holds the start of the converted region."
        (point-max)))
 
 (defun prisma-diff ()
-  "Display a summary of the edits made in the mirror since the conversion.
-It compares the mirror with its text at conversion, in one format: the
-two parsers give a few nodes different props for the same content."
+  "Show how many blocks of the mirror changed since the conversion."
   (interactive)
   (unless prisma-mirror-mode
     (error "Prisma: not in a mirror buffer"))
   (let* ((target-fmt prisma--target-format)
          (mirror-text (buffer-substring-no-properties
                        (point-min) (point-max)))
+         ;; Both texts parse in one format: the Markdown and the Org parser
+         ;; can read the same block into nodes with different props.
          (diff (progn
                  (require 'prisma-diff)
                  (prisma-diff-ast (prisma-parse target-fmt prisma--mirror-text)
@@ -745,21 +716,17 @@ two parsers give a few nodes different props for the same content."
 
 ;;;; Mirror minor mode
 
-
-
 (defvar prisma-mirror-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-c") #'prisma-commit)
     (define-key map (kbd "C-c C-k") #'prisma-cancel)
-    (define-key map (kbd "C-c C-p C-c") #'prisma-commit)
-    (define-key map (kbd "C-c C-p C-k") #'prisma-cancel)
-    (define-key map (kbd "C-c C-p C-d") #'prisma-diff)
     map)
   "Keymap for `prisma-mirror-mode'.")
 
 (define-minor-mode prisma-mirror-mode
-  "Minor mode for Prisma mirror buffers.
-Provides commit/cancel bindings and tracks source buffer linkage."
+  "Minor mode of the mirror buffers that `prisma-convert' opens.
+
+\\{prisma-mirror-mode-map}"
   :lighter " Prisma"
   :keymap prisma-mirror-mode-map
   (if prisma-mirror-mode
@@ -784,25 +751,19 @@ Provides commit/cancel bindings and tracks source buffer linkage."
          (propertize (format " Prisma: %s -> %s "
                              (or prisma--source-format "?")
                              (or prisma--target-format "?"))
-                     'face '(:weight bold :inherit font-lock-function-name-face))
+                     'face 'font-lock-function-name-face)
          (when prisma--source-buffer
            (propertize (format " [%s] "
                                (buffer-name prisma--source-buffer))
-                       'face '(:inherit font-lock-string-face)))
+                       'face 'font-lock-string-face))
          (when prisma--region-bounds
-           (propertize " [region] " 'face '(:inherit warning)))
+           (propertize " [region] " 'face 'warning))
          (propertize " │ " 'face 'shadow)
-         (propertize (prisma--key-for #'prisma-commit)
-                     'face '(:weight bold :inherit success))
+         (propertize (prisma--key-for #'prisma-commit) 'face 'success)
          (propertize " commit " 'face 'shadow)
          (propertize "│ " 'face 'shadow)
-         (propertize (prisma--key-for #'prisma-cancel)
-                     'face '(:weight bold :inherit error))
-         (propertize " cancel " 'face 'shadow)
-         (propertize "│ " 'face 'shadow)
-         (propertize (prisma--key-for #'prisma-diff)
-                     'face '(:weight bold :inherit font-lock-constant-face))
-         (propertize " diff" 'face 'shadow))))
+         (propertize (prisma--key-for #'prisma-cancel) 'face 'error)
+         (propertize " cancel" 'face 'shadow))))
 
 (defun prisma--kill-buffer-query ()
   "Warn before killing a modified mirror buffer."

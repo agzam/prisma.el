@@ -190,20 +190,29 @@ FORMAT is `org', `markdown' or nil for a buffer of neither format."
     (expect (advice-member-p #'prisma-yank--reading-kill-a 'current-kill)
             :to-be nil))
 
-  (it "advises Evil's paste commands while Evil is loaded, and only then"
+  (it "advises Evil's paste commands whether Evil loads before the mode or after"
     ;; Emacs keeps the advice of an undefined function aside until it is defined.
-    (cl-letf (((symbol-function 'evil-paste-after) #'ignore)
-              ((symbol-function 'evil-paste-before) #'ignore))
-      (dlet ((features (cons 'evil features)))
+    (let ((paste (lambda (count &optional _register _handler)
+                   (list count prisma-yank-inhibit))))
+      (cl-letf (((symbol-function 'evil-paste-after) nil)
+                ((symbol-function 'evil-paste-before) paste))
         (prisma-yank-mode 1)
-        (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-after) :to-be-truthy)
-        (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-before) :to-be-truthy)
+        (expect (fboundp 'evil-paste-after) :to-be nil)
+        (defalias 'evil-paste-after paste)
+        (expect (evil-paste-after '(4)) :to-equal '(nil t))
+        (expect (evil-paste-before '(4)) :to-equal '(nil t))
         (prisma-yank-mode -1)
-        (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-after) :to-be nil))
-      (prisma-yank-mode 1)
-      (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-after) :to-be nil)
-      (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-before) :to-be nil)
-      (prisma-yank-mode -1)))
+        (expect (evil-paste-after '(4)) :to-equal '((4) nil))
+        (expect (evil-paste-before '(4)) :to-equal '((4) nil)))))
+
+  (it "changes nothing in Emacs when its file loads"
+    (let ((after-load-alist nil)
+          (yank-transform-functions nil))
+      (load "prisma-yank" nil t)
+      (expect after-load-alist :to-be nil)
+      (expect yank-transform-functions :to-be nil)
+      (expect (advice-member-p #'prisma-yank--tag-kill 'kill-new) :to-be nil)
+      (expect (advice-member-p #'prisma-yank--evil-paste-a 'evil-paste-after) :to-be nil)))
 
   (it "converts a real kill on a real yank"
     (prisma-yank-test-stub-conversion)

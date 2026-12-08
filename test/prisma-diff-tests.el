@@ -3,7 +3,7 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;;; Commentary:
-;;  Tests for the AST structural diff algorithm.
+;;  Tests for prisma-diff.el, which compares the blocks of two documents.
 ;;
 ;;; Code:
 

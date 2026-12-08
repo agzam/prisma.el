@@ -3,23 +3,21 @@
 ;; Copyright (C) 2026 Ag Ibragimov
 ;;
 ;; Author: Ag Ibragimov <agzam.ibragimov@gmail.com>
+;; Assisted-by: ECA:claude-opus-5
 ;; Maintainer: Ag Ibragimov <agzam.ibragimov@gmail.com>
 ;; Homepage: https://github.com/agzam/prisma.el
 ;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;; This file is not part of GNU Emacs.
-;;
+
 ;;; Commentary:
-;;
-;; Kills remember the markup format of the buffer they came from.  When
-;; the paste target uses the other format, the text goes through Prisma
-;; on the way in: Markdown pasted into Org arrives as Org, Org pasted
-;; into Markdown arrives as Markdown.
-;;
-;; Turn it on with `prisma-yank-mode'.  It hooks the kill ring itself,
-;; so it covers `yank', `yank-pop' and Evil's paste commands alike.
-;;
+
+;; Kills remember the markup format of the buffer they came from.  With
+;; `prisma-yank-mode' on, Markdown pasted into an Org buffer arrives as
+;; Org, and Org pasted into a Markdown buffer as Markdown.  The mode works
+;; on the kill ring, so `yank', `yank-pop' and Evil's paste commands convert.
+
 ;;; Code:
 
 (require 'prisma)
@@ -31,9 +29,9 @@
 Bind it around a paste to opt out of conversion for that paste.")
 
 (defconst prisma-yank--convertible-handlers '(nil evil-yank-line-handler)
-  "The `yank-handler' functions conversion is known to survive.
-Rectangle handlers carry their lines beside the text, where no
-whole-blob conversion can reach them.")
+  "The `yank-handler' functions whose kills can be converted.
+A rectangle kill keeps its lines in its handler, out of the reach of
+the conversion.")
 
 (defvar prisma-yank--reading-kill nil
   "Non-nil while `current-kill' runs.
@@ -44,17 +42,17 @@ about it.")
 ;;;; Kill side
 
 (defun prisma-yank--tag-kill (&rest _)
-  "Record the current buffer's markup format on the freshest kill.
-`:after' advice for `kill-new', the funnel every kill passes through."
+  "Record the current buffer's markup format on the newest kill.
+`:after' advice for `kill-new', which every kill goes through."
   (when-let* (((not prisma-yank--reading-kill))
               (format (prisma--detect-source-format))
               (text (car kill-ring)))
     (put-text-property 0 (length text) 'prisma-format format text)))
 
 (defun prisma-yank--reading-kill-a (fn &rest args)
-  "Call FN with ARGS over a marked dynamic extent.
-`:around' advice for `current-kill', which kills the text it reads
-from the system clipboard."
+  "Call FN with ARGS while `prisma-yank--reading-kill' is t.
+`:around' advice for `current-kill', which puts the text it reads from
+the system clipboard on the kill ring."
   (let ((prisma-yank--reading-kill t))
     (apply fn args)))
 
@@ -118,25 +116,14 @@ copies.  REGISTER and YANK-HANDLER pass through untouched.
         (funcall fn nil register yank-handler))
     (funcall fn count register yank-handler)))
 
-(defun prisma-yank--install-evil ()
-  "Advise Evil's paste commands, once Evil is loaded to be advised."
-  (when (featurep 'evil)
-    (advice-add 'evil-paste-after :around #'prisma-yank--evil-paste-a)
-    (advice-add 'evil-paste-before :around #'prisma-yank--evil-paste-a)))
-
 ;;;; Entry point
 
 ;;;###autoload
 (define-minor-mode prisma-yank-mode
   "Convert kills between Markdown and Org as they are pasted.
-
-A kill remembers the markup format of the buffer it came from.
-Pasting it into a buffer of the other format converts it first, so
-copying between Markdown and Org needs no thought.  Everything else
-pastes as it always did.
-
-A bare \\[universal-argument] before the paste command inserts the
-kill unchanged; so does binding `prisma-yank-inhibit' around a paste."
+A kill remembers the format of the buffer it came from, and a paste into
+a buffer of the other format converts it.  A bare \\[universal-argument]
+before the paste, or `prisma-yank-inhibit' bound around it, pastes as is."
   :global t
   :group 'prisma
   (if prisma-yank-mode
@@ -144,16 +131,14 @@ kill unchanged; so does binding `prisma-yank-inhibit' around a paste."
         (advice-add 'kill-new :after #'prisma-yank--tag-kill)
         (advice-add 'current-kill :around #'prisma-yank--reading-kill-a)
         (add-hook 'yank-transform-functions #'prisma-yank--transform)
-        (prisma-yank--install-evil))
+        ;; Before Evil loads, Emacs keeps this advice until Evil defines them.
+        (advice-add 'evil-paste-after :around #'prisma-yank--evil-paste-a)
+        (advice-add 'evil-paste-before :around #'prisma-yank--evil-paste-a))
     (advice-remove 'kill-new #'prisma-yank--tag-kill)
     (advice-remove 'current-kill #'prisma-yank--reading-kill-a)
     (remove-hook 'yank-transform-functions #'prisma-yank--transform)
     (advice-remove 'evil-paste-after #'prisma-yank--evil-paste-a)
     (advice-remove 'evil-paste-before #'prisma-yank--evil-paste-a)))
-
-(with-eval-after-load 'evil
-  (when prisma-yank-mode
-    (prisma-yank--install-evil)))
 
 (provide 'prisma-yank)
 ;;; prisma-yank.el ends here
