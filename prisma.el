@@ -6,7 +6,7 @@
 ;; Assisted-by: ECA:claude-opus-5
 ;; Maintainer: Ag Ibragimov <agzam.ibragimov@gmail.com>
 ;; Created: May 09, 2026
-;; Version: 1.2.1
+;; Version: 1.3.0
 ;; Keywords: text outlines convenience
 ;; Homepage: https://github.com/agzam/prisma.el
 ;; Package-Requires: ((emacs "29.1"))

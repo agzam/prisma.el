@@ -1,6 +1,6 @@
 #+TITLE: Changelog
 
-* Unreleased
+* 1.3.0
 - Markdown code fences grow past the longest backtick run in the body, so a body line such as =```= or =a```= no longer closes the block early; a last body line that only looks like a closing fence stays in the body
 - Markdown that does not end in a newline parses like Markdown that does: a heading, a rule or a closing fence on the last line is no longer dropped or misread
 - Markdown underlined (setext) headings and YAML or TOML front matter are read; before, they were dropped, and a structural edit deleted them from the source
