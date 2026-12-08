@@ -3,8 +3,8 @@
 
 Same content, different spectrum.
 
-* Status: experimentally stable
-*This is a somewhat experimental unit, use at your own discretion and risk.* Things may change drastically, or I may decide to scrap the entire idea and re-implement it differently. Personally, I've been using it very successfully, but I'd still advise caution when editing large and very important documents; I cannot guarantee that changing something in one place won't inexplicably move things around in some other parts of the document. This is a fundamentally very difficult problem to solve deterministically - structural diffing of dissimilar formats. Add to this the various, different flavors of markdown and voila! Now you have a jumble.
+* Status: no longer strictly experimental
+Until very recently I considered this unit to remain somewhat experimental, and I'd still suggest to apply caution when editing large and important documents; The nature of structural diffing is a fundamentally difficult problem to solve deterministically and predictably - changing just a single character in one place, and then inducing automatic conversion to a different format inevitably may lead to unwanted changes someplace else in the document. Org-mode files are innately of a tree structure, while Markdown never imposes any structure at all. In addition, there are many different flavors and conventions around Markdown. If you ever notice weird and undesired behavior, please consider filing a bug, comprehensive as you can possibly describe it.
 
 * Seamless conversion and editing
 
