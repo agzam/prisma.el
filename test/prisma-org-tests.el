@@ -66,6 +66,13 @@ START and END count from 0, and END comes before any blanks after the markup."
                         (prisma-test-org-element-spans (org-element-contents object))))))
             objects))
 
+(defun prisma-test-org-dedent (text node)
+  "Return a function that drops the indentation of NODE in TEXT after a newline.
+That is the column of NODE, which a block inside a list item has."
+  (let* ((start (prisma-model-start node))
+         (column (- start 1 (or (cl-position ?\n text :end start :from-end t) -1))))
+    (lambda (s) (replace-regexp-in-string (format "\n[ \t]\\{0,%d\\}" column) "\n" s t t))))
+
 (defun prisma-test-org-reads-back (text node depth)
   "Expect the text of NODE in TEXT to parse to NODE, DEPTH levels down."
   (let ((nodes (seq-reduce (lambda (nodes _)
@@ -73,8 +80,9 @@ START and END count from 0, and END comes before any blanks after the markup."
                              (prisma-model-children (car nodes)))
                            (number-sequence 2 depth)
                            (prisma-model-children
-                            (prisma-parse 'org (substring text (prisma-model-start node)
-                                                          (prisma-model-end node)))))))
+                            (prisma-parse 'org (funcall (prisma-test-org-dedent text node)
+                                                        (substring text (prisma-model-start node)
+                                                                   (prisma-model-end node))))))))
     (expect (mapcar #'prisma-test-gen-shape nodes)
             :to-equal (list (prisma-test-gen-shape node)))))
 
@@ -96,9 +104,14 @@ FIX is the change the parser makes to values, such as unescaping pipes."
       ('blockquote (prisma-test-org-block-sits text child))
       ('list
        (prisma-test-org-reads-back text child 2)
-       (dolist (inline (prisma-model-children child))
-         (prisma-test-org-inline-sits
-          text inline (lambda (s) (replace-regexp-in-string "\n[ \t]+" "\n" s)))))
+       ;; The values of the text of an item drop all the indentation.
+       (seq-do-indexed (lambda (block i)
+                         (if (and (= i 0) (eq (prisma-model-type block) 'paragraph))
+                             (dolist (inline (prisma-model-children block))
+                               (prisma-test-org-inline-sits
+                                text inline (lambda (s) (replace-regexp-in-string "\n[ \t]+" "\n" s))))
+                           (prisma-test-org-block-sits text block)))
+                       (prisma-model-children child)))
       ('table
        (prisma-test-org-reads-back text child 2)
        (dolist (cell (prisma-model-children child))
@@ -107,7 +120,7 @@ FIX is the change the parser makes to values, such as unescaping pipes."
          (dolist (inline (prisma-model-children cell))
            (prisma-test-org-inline-sits
             text inline (lambda (s) (string-replace "\\|" "|" s))))))
-      (_ (prisma-test-org-inline-sits text child #'identity)))))
+      (_ (prisma-test-org-inline-sits text child (prisma-test-org-dedent text node))))))
 
 (defun prisma-test-org-adjacent-texts (node)
   "Return the pairs of adjacent text nodes in the tree of NODE."
@@ -159,6 +172,20 @@ FIX is the change the parser makes to values, such as unescaping pipes."
         (dolist (child (prisma-model-children ast))
           (prisma-test-org-block-sits text child)))))
 
+  (it "read the same blocks when indented, as inside a list item, each node over its own text"
+    (tc/checking "org indented" (:num-tests 200 :seed 42)
+        [doc prisma-test-gen-document
+         indent (gen/elements '(" " "  " "   " "    " "\t" " \t"))]
+      (let* ((text (prisma-render 'org doc))
+             (moved (mapconcat (lambda (line) (if (string-empty-p line) line (concat indent line)))
+                               (split-string text "\n") "\n"))
+             (nodes (prisma-org--parse-indented (split-string moved "\n") 0)))
+        (expect (mapcar (lambda (node) (prisma-test-gen-shape node t)) nodes)
+                :to-equal (mapcar (lambda (node) (prisma-test-gen-shape node t))
+                                  (prisma-model-children (prisma-parse 'org text))))
+        (dolist (node nodes)
+          (prisma-test-org-block-sits moved node)))))
+
   (it "keep the paragraphs of a quote apart"
     (let ((org "#+begin_quote\na\n\nb\n#+end_quote"))
       (expect (mapcar #'prisma-model-type
@@ -199,6 +226,15 @@ FIX is the change the parser makes to values, such as unescaping pipes."
                   (prisma-model-children ast) (cdr (prisma-model-children ast)))
         (expect (prisma-test-org-roundtrip once) :to-equal once))))
 
+  (it "keeps every word of the text in its Markdown, and in its Org again"
+    (tc/checking "org words" (:num-tests 300 :seed 42)
+        [text prisma-test-gen-noise]
+      (let ((ast (prisma-parse 'org text)))
+        (expect (prisma-test-gen-pims (prisma-render 'markdown ast))
+                :to-equal (prisma-test-gen-pims text))
+        (expect (prisma-test-gen-pims (prisma-render 'org ast))
+                :to-equal (prisma-test-gen-pims text)))))
+
   (it "reads a block it has no node for, or a stray end line, as a paragraph"
     (expect (prisma-test-org-roundtrip "#+begin_example\nx\n#+end_example\n")
             :to-equal "#+begin_example\nx\n#+end_example")
@@ -214,7 +250,9 @@ FIX is the change the parser makes to values, such as unescaping pipes."
     (let ((case-fold-search nil))
       (expect (prisma-test-org-types "#+BEGIN_SRC R\nx\n#+END_SRC\n\n#+BEGIN_QUOTE\ny\n#+END_QUOTE")
               :to-equal '(code-block blockquote))
-      (expect (prisma-test-org-types "a\n#+END_SRC") :to-equal '(paragraph paragraph))))
+      (expect (prisma-test-org-types "a\n#+END_SRC") :to-equal '(paragraph paragraph))
+      (expect (prisma-test-org->md "- a\n    - b\n  #+BEGIN_SRC sh\n  x\n      y\n  #+END_SRC")
+              :to-equal "- a\n  - b\n\n  ```sh\n  x\n      y\n  ```")))
 
   (it "keeps the case and the header arguments of a code block language"
     (expect (prisma-test-org->md "#+begin_src R :results output\nx\n#+end_src")
@@ -224,6 +262,26 @@ FIX is the change the parser makes to values, such as unescaping pipes."
     (expect (prisma-test-org-types "- a\n  b\n- c") :to-equal '(list))
     (expect (prisma-test-org->md "- a\n  b\n- c") :to-equal "- a\n  b\n- c")
     (expect (prisma-test-org-roundtrip "10. a\n    *b*") :to-equal "1. a\n   *b*"))
+
+  (it "reads the blocks inside a list item"
+    (expect (prisma-test-org->md "1. a\n   - b\n     c\n   - d\n\n   e\n2. f")
+            :to-equal "1. a\n   - b\n     c\n   - d\n\n   e\n2. f")
+    ;; A code block keeps its indentation under its own #+begin_src line.
+    (expect (prisma-test-org->md
+             "- a\n    - b\n  c\n\n  #+begin_src python\n  def f():\n      pass\n  #+end_src")
+            :to-equal "- a\n  - b\n\n  c\n\n  ```python\n  def f():\n      pass\n  ```"))
+
+  (it "reads a bullet that ends its line as a list item"
+    (expect (prisma-test-org-types "-") :to-equal '(list))
+    (expect (prisma-test-org->md "-\n  - a\n- b") :to-equal "-\n  - a\n- b"))
+
+  (it "keeps the text after a block keyword"
+    (expect (prisma-test-org->md "#+begin_quote a\nb\n#+end_quote c")
+            :to-equal "#+begin_quote a\nb\n\n#+end_quote c")
+    (expect (prisma-model-prop (car (prisma-model-children
+                                     (prisma-parse 'org "#+begin_src\n#+end_src x\n#+end_src")))
+                               :body)
+            :to-equal "#+end_src x\n"))
 
   (it "places the inline nodes of a cell after an escaped pipe"
     (let* ((text "| \\| *b* |")

@@ -1,5 +1,12 @@
 #+TITLE: Changelog
 
+* Unreleased
+- A list item keeps every block it holds, in both formats: nested lists, later paragraphs, code blocks, quotes and tables. Markdown used to keep only the first paragraph of an item, so =prisma-yank-mode= pasted a nested list without its sub-items, and a commit of an edited list deleted them from the source
+- Org reads the indented lines under a list item as its blocks; a code block there keeps its indentation under its own =#+begin_src= line, and a bullet alone on its line is an empty item
+- Markdown HTML blocks, link reference definitions and text tree-sitter fails to parse pass through as they are, and indented code blocks become code blocks; all of them used to be dropped
+- Org: text after =#+begin_quote=, =#+end_quote= or =#+end_src= on the same line stays in the text; it used to be dropped
+- Tests: generated lists nest blocks three levels deep; properties check that text of any shape keeps every word through both formats, and that an indented Org document reads as the same blocks
+
 * 1.3.0
 - Markdown code fences grow past the longest backtick run in the body, so a body line such as =```= or =a```= no longer closes the block early; a last body line that only looks like a closing fence stays in the body
 - Markdown that does not end in a newline parses like Markdown that does: a heading, a rule or a closing fence on the last line is no longer dropped or misread

@@ -13,6 +13,7 @@
 (require 'prisma)
 (require 'prisma-md)
 (require 'prisma-org)
+(require 'prisma-yank)
 (require 'prisma-test-gen)
 (require 'prisma-test-spec)
 
@@ -93,6 +94,33 @@
   (it "keeps the lines of a list item that line up under its text"
     (expect (prisma-test-md->org "- a\n  b\n- c") :to-equal "- a\n  b\n- c")
     (expect (prisma-test-md->org "- a\nb") :to-equal "- a\n  b"))
+
+  (it "keeps the nested lists of a list item"
+    (expect (prisma-test-md->org "1. a `x`.\n   - b ([c](u)).\n   - d\n2. e\n   - f\n")
+            :to-equal "1. a ~x~.\n   - b ([[u][c]]).\n   - d\n2. e\n   - f"))
+
+  (it "keeps the blocks after the text of a list item"
+    (expect (prisma-test-md->org (concat "- a\n\n  b\n\n  ```sh\n  x\n\n\n  y\n  ```\n\n"
+                                         "  > q\n  > r\n\n  | h |\n  |---|\n  | 1 |\n- c\n"))
+            :to-equal (concat "- a\n\n  b\n\n  #+begin_src sh\n  x\n\n\n  y\n  #+end_src\n\n"
+                              "  #+begin_quote\n  q\n  r\n  #+end_quote\n\n  | h |\n  |---|\n  | 1 |\n- c")))
+
+  (it "reads a list item that starts with a block"
+    (expect (prisma-test-md->org "- - a\n  - b\n- ```\n  x\n  ```\n")
+            :to-equal "-\n  - a\n  - b\n-\n  #+begin_src \n  x\n  #+end_src"))
+
+  (it "keeps HTML blocks, link reference definitions and indented code"
+    (expect (prisma-test-md->org "a\n\n<div>\nb\n</div>\n\n[r]: http://x\n\n    code\n        more\n")
+            :to-equal "a\n\n<div>\nb\n</div>\n\n[r]: http://x\n\n#+begin_src \ncode\n    more\n#+end_src")
+    (expect (prisma-test-md->org "> a\n>\n>     code\n")
+            :to-equal "#+begin_quote\na\n\n#+begin_src \ncode\n#+end_src\n#+end_quote")
+    (expect (prisma-render 'markdown (prisma-parse 'markdown "<div>\nb\n</div>\n\n[r]: http://x\n"))
+            :to-equal "<div>\nb\n</div>\n\n[r]: http://x"))
+
+  (it "keeps the text tree-sitter fails to parse"
+    ;; The grammar reads this item as an error node around a and the div.
+    (expect (prisma-test-md->org "- a\n\n  <div>\n  b\n  </div>\n\n      code\n- c\n")
+            :to-equal "-\n  a\n\n  <div>\n  b\n  </div>\n\n  #+begin_src \n  code\n  #+end_src\n- c"))
 
   (it "writes a link or image with no destination or description"
     (dolist (md '("[a]()" "![a]()" "![](u)"))
@@ -183,6 +211,9 @@
                                :body)
             :to-equal "```elisp\n(foo)\n```\n"))
 
+  (it "keep the last body line of a block whose closing fence ends that line"
+    (expect (prisma-model-prop (prisma-test-md-first "```\na```\n") :body) :to-equal "a\n"))
+
   (it "keep a blank body when the closing fence ends the input"
     (expect (prisma-model-prop (prisma-test-md-first "```text\n\n```") :body)
             :to-equal "\n"))
@@ -236,7 +267,35 @@
                   children (cdr children)))))
 
   (it "reads a single tilde pair around a character"
-    (expect (prisma-test-md->org "~#~") :to-equal "+#+")))
+    (expect (prisma-test-md->org "~#~") :to-equal "+#+"))
+
+  (it "keeps every word of the text in its Org, and in its Markdown again"
+    (tc/checking "markdown words" (:num-tests 300 :seed 42)
+        [text prisma-test-gen-noise]
+      (let ((ast (prisma-parse 'markdown text)))
+        (expect (prisma-test-gen-pims (prisma-render 'org ast))
+                :to-equal (prisma-test-gen-pims text))
+        (expect (prisma-test-gen-pims (prisma-render 'markdown ast))
+                :to-equal (prisma-test-gen-pims text))))))
+
+(describe "Markdown pasted into Org"
+
+  (it "keeps the nested items of a list"
+    (let ((kill-ring nil)
+          (kill-ring-yank-pointer nil)
+          (interprogram-cut-function nil)
+          (interprogram-paste-function nil))
+      (unwind-protect
+          (progn
+            (prisma-yank-mode 1)
+            (with-temp-buffer
+              (setq major-mode 'markdown-mode)
+              (kill-new (copy-sequence "1. a\n   - b\n   - c\n2. d\n   - e\n")))
+            (with-temp-buffer
+              (setq major-mode 'org-mode)
+              (insert-for-yank (current-kill 0))
+              (expect (buffer-string) :to-equal "1. a\n   - b\n   - c\n2. d\n   - e")))
+        (prisma-yank-mode -1)))))
 
 (provide 'prisma-md-tests)
 

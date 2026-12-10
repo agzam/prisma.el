@@ -296,7 +296,17 @@ Kill it, and every mirror and diff buffer, afterwards."
     (:name "edge: new block keeps the final newline"
      :source "pim\n"
      :edits (("pim" . "pim\n\nzz new"))
-     :expected "pim\n\nzz new\n"))
+     :expected "pim\n\nzz new\n")
+
+    (:name "edit: item next to a nested list keeps the nested items"
+     :source "1. a\n   - b\n   - c\n2. d"
+     :edits (("d" . "dd"))
+     :expected "1. a\n   - b\n   - c\n2. dd")
+
+    (:name "edit: nested item"
+     :source "- a\n  - b\n\n  ```sh\n  x\n\n\n  y\n  ```\n- c"
+     :edits (("b" . "bb"))
+     :expected "- a\n  - bb\n\n  ```sh\n  x\n\n\n  y\n  ```\n- c"))
 
   "Fixture cases for MD -> Org -> MD round-trip testing.
 Each entry is a plist with :name, :source, :edits and :expected.")
@@ -312,7 +322,12 @@ Each entry is a plist with :name, :source, :edits and :expected.")
     (:name "edit: Org markup line added to code block"
      :source "#+begin_src org\n,* TODO x\n,#+end_src\n#+end_src"
      :edits (("#+end_src\n```" . "#+end_src\n* added\n```"))
-     :expected "#+begin_src org\n,* TODO x\n,#+end_src\n,* added\n#+end_src"))
+     :expected "#+begin_src org\n,* TODO x\n,#+end_src\n,* added\n#+end_src")
+
+    (:name "edit: item next to a nested list keeps the nested items"
+     :source "1. a\n   - b\n\n   #+begin_src sh\n   x\n   #+end_src\n2. d"
+     :edits (("d" . "dd"))
+     :expected "1. a\n   - b\n\n   #+begin_src sh\n   x\n   #+end_src\n2. dd"))
 
   "Fixture cases for Org -> MD -> Org round-trip testing.")
 

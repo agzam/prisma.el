@@ -239,6 +239,9 @@ This is the rule of `org-unescape-code-in-string'."
 
 ;;;; Block-level parser
 
+(defconst prisma-org--bullet-re "^\\(?:-\\|[0-9]+\\.\\)\\(?: \\|$\\)"
+  "Regexp of the bullet that opens a list item.")
+
 (defun prisma-org-parse (text)
   "Parse Org TEXT into a document tree."
   (prisma-model-document
@@ -329,7 +332,7 @@ A line matching BEGIN-REGEX opens a nested block with its own end line."
                  (after-begin-pos (+ cur-pos (length line) 1))
                  (collected (prisma-org--collect-block-body
                              lines (1+ i) after-begin-pos
-                             "^#\\+end_src"))
+                             "^#\\+end_src[ \t]*$"))
                  (body-lines (plist-get collected :body))
                  (body (if body-lines
                            (concat (mapconcat #'prisma-org--unescape-code
@@ -345,13 +348,14 @@ A line matching BEGIN-REGEX opens a nested block with its own end line."
                    :source-format 'org)
                   result)))
 
-         ;; Blockquote: #+begin_quote ... #+end_quote
-         ((string-match "^#\\+begin_quote" (downcase line))
+         ;; Blockquote: #+begin_quote ... #+end_quote; text after a keyword
+         ;; makes the line a paragraph, so the conversion keeps that text.
+         ((string-match "^#\\+begin_quote[ \t]*$" (downcase line))
           (let* ((block-start cur-pos)
                  (after-begin-pos (+ cur-pos (length line) 1))
                  (collected (prisma-org--collect-block-body
                              lines (1+ i) after-begin-pos
-                             "^#\\+end_quote" "^#\\+begin_quote"))
+                             "^#\\+end_quote[ \t]*$" "^#\\+begin_quote[ \t]*$"))
                  (inner-blocks (prisma-org--parse-blocks
                                 (plist-get collected :body)
                                 after-begin-pos)))
@@ -382,7 +386,7 @@ A line matching BEGIN-REGEX opens a nested block with its own end line."
           (setq i (1+ i)))
 
          ;; List: - item or N. item
-         ((string-match "^\\(?:- \\|[0-9]+\\. \\)" line)
+         ((string-match-p prisma-org--bullet-re line)
           (pcase-let ((`(,node ,next-i ,next-pos)
                        (prisma-org--parse-list lines i cur-pos)))
             (push node result)
@@ -404,70 +408,127 @@ Returns (list-node next-i next-pos)."
   (let ((items nil)
         (i start-i)
         (nlines (length lines))
-        (cur-pos pos)
-        (list-start pos)
-        (ordered nil))
-    ;; Detect ordered vs unordered from first line
-    (when (string-match "^[0-9]+\\. " (nth i lines))
-      (setq ordered t))
-    (while (and (< i nlines)
-                (let ((line (nth i lines)))
-                  (string-match "^\\(?:- \\|[0-9]+\\. \\)" line)))
-      (let* ((line (nth i lines))
-             (item-start cur-pos)
-             ;; Parse checkbox
-             (has-checked (string-match
-                           "^\\(?:- \\|[0-9]+\\. \\)\\[X\\] " line))
-             (has-unchecked (string-match
-                             "^\\(?:- \\|[0-9]+\\. \\)\\[ \\] " line))
-             (checkbox (cond (has-checked 'checked)
-                             (has-unchecked 'unchecked)))
-             ;; Extract content after marker (and optional checkbox)
-             (content (cond
-                       (has-checked
-                        (replace-regexp-in-string
-                         "^\\(?:- \\|[0-9]+\\. \\)\\[X\\] " "" line))
-                       (has-unchecked
-                        (replace-regexp-in-string
-                         "^\\(?:- \\|[0-9]+\\. \\)\\[ \\] " "" line))
-                       (t (replace-regexp-in-string
-                           "^\\(?:- \\|[0-9]+\\. \\)" "" line))))
-             (content-offset (- (length line) (length content)))
-             (more (cl-loop for j from (1+ i) below nlines
-                            for next = (nth j lines)
-                            while (prisma-org--continuation-p next)
-                            collect next))
-             (item-end (+ cur-pos (length line)
-                          (apply #'+ (mapcar (lambda (l) (1+ (length l))) more))))
-             ;; Parsed with its indentation, so positions stay true;
-             ;; the values drop it, as Org does.
-             (children (prisma-org--map-values
-                        (lambda (value) (replace-regexp-in-string "\n[ \t]+" "\n" value))
-                        (prisma-org--parse-inlines
-                         (mapconcat #'identity (cons content more) "\n")
-                         (+ cur-pos content-offset)))))
-        (push (prisma-model-list-item
-               :checkbox checkbox
-               :children children
-               :start item-start
-               :end item-end
-               :source-format 'org)
-              items)
-        (setq cur-pos (1+ item-end))
-        (setq i (+ i 1 (length more)))))
+        (cur-pos pos))
+    ;; No sequence of items exists up front: where one item ends shows
+    ;; only once the item before it is read.
+    (while (and (< i nlines) (string-match-p prisma-org--bullet-re (nth i lines)))
+      (let ((item-lines (prisma-org--item-lines (nthcdr i lines))))
+        (push (prisma-org--parse-item item-lines cur-pos) items)
+        (setq cur-pos (+ cur-pos (prisma-org--lines-length item-lines)))
+        (setq i (+ i (length item-lines)))))
     (list (prisma-model-list
-           :ordered ordered
+           :ordered (and (string-match-p "\\`[0-9]" (nth start-i lines)) t)
            :children (nreverse items)
-           :start list-start :end (1- cur-pos)
+           :start pos :end (1- cur-pos)
            :source-format 'org)
           i cur-pos)))
+
+(defun prisma-org--lines-length (lines)
+  "Return the length of LINES with a newline after each."
+  (seq-reduce (lambda (sum line) (+ sum 1 (length line))) lines 0))
+
+(defun prisma-org--item-lines (lines)
+  "Return the lines of the list item at the head of LINES.
+After its first line, the item holds the indented lines and the blank
+lines between them."
+  (let* ((rest (cdr lines))
+         (end (or (cl-position-if-not (lambda (line) (string-match-p "\\`\\(?:[ \t]\\|\\'\\)" line))
+                                      rest)
+                  (length rest)))
+         (last (cl-position-if (lambda (line) (string-match-p "[^ \t]" line))
+                               rest :end end :from-end t)))
+    (seq-take lines (+ 2 (or last -1)))))
+
+(defun prisma-org--parse-item (lines pos)
+  "Return the `list-item' that LINES hold, the first of them at offset POS.
+The text after the bullet and the lines that continue it make the first
+paragraph; the lines after those hold the other blocks of the item."
+  (let* ((line (car lines))
+         (head (progn (string-match "\\`\\(?:-\\|[0-9]+\\.\\)\\(?: \\[\\([Xx ]\\)\\] \\| \\|\\'\\)"
+                                    line)
+                      (cons (match-end 0) (match-string 1 line))))
+         (content-offset (car head))
+         (content (substring line content-offset))
+         (blank (string-empty-p (string-trim content)))
+         (more (unless blank (seq-take-while #'prisma-org--continuation-p (cdr lines))))
+         (lead-end (+ pos (prisma-org--lines-length (cons line more)) -1))
+         ;; Parsed with its indentation, so positions stay true;
+         ;; the values drop it, as Org does.
+         (lead (unless blank
+                 (prisma-model-paragraph
+                  :children (prisma-org--map-values
+                             (lambda (value) (replace-regexp-in-string "\n[ \t]+" "\n" value))
+                             (prisma-org--parse-inlines
+                              (mapconcat #'identity (cons content more) "\n")
+                              (+ pos content-offset)))
+                  :start (+ pos content-offset) :end lead-end
+                  :source-format 'org)))
+         (rest (nthcdr (1+ (length more)) lines)))
+    (prisma-model-list-item
+     :checkbox (pcase (cdr head) ((or "X" "x") 'checked) (" " 'unchecked))
+     :children (append (and lead (list lead))
+                       (and rest (prisma-org--parse-indented rest (1+ lead-end))))
+     :start pos
+     :end (+ pos (prisma-org--lines-length lines) -1)
+     :source-format 'org)))
+
+(defun prisma-org--parse-indented (lines pos)
+  "Parse LINES, the first of them at offset POS, into blocks.
+LINES lose the indentation of the first of them that is not blank, so a
+block inside a list item reads as it would at the top; a code block loses
+that of its #+begin_src line.  The positions stay those in LINES."
+  (let* ((indent (lambda (line) (string-match "[^ \t]\\|\\'" line)))
+         (width (if-let* ((first (seq-find (lambda (line) (string-match-p "[^ \t]" line)) lines)))
+                    (funcall indent first)
+                  0))
+         (cuts (reverse
+                (car (seq-reduce
+                      (pcase-lambda (`(,cuts . ,src-cut) line)
+                        (let* ((ws (funcall indent line))
+                               (cut (min (or src-cut width) ws))
+                               (key (downcase (substring line ws))))
+                          (cons (cons cut cuts)
+                                (cond (src-cut (unless (string-match-p "\\`#\\+end_src[ \t]*\\'" key)
+                                                 src-cut))
+                                      ((string-match-p "\\`#\\+begin_src\\(?: .*\\)?\\'" key) cut)))))
+                      lines (cons nil nil)))))
+         (trimmed (cl-mapcar #'substring lines cuts))
+         (shifts (prisma-org--shifts trimmed cuts pos)))
+    (mapcar (lambda (node) (prisma-org--shift node shifts))
+            (prisma-org--parse-blocks trimmed pos))))
+
+(defun prisma-org--shifts (lines cuts pos)
+  "Return (START . SHIFT) for each of LINES, the last of them first.
+LINES begin at offset POS and lost the CUTS before their text.  START is
+the offset of a line, and SHIFT moves an offset on it to the uncut text."
+  (car (seq-reduce (pcase-lambda (`(,table ,start ,shift) `(,line . ,cut))
+                     (list (cons (cons start (+ shift cut)) table)
+                           (+ start (length line) 1)
+                           (+ shift cut)))
+                   (cl-mapcar #'cons lines cuts)
+                   (list nil pos 0))))
+
+(defun prisma-org--shift (node shifts)
+  "Return NODE with its positions and those of its children moved by SHIFTS.
+SHIFTS is a table that `prisma-org--shifts' returns."
+  (let ((move (lambda (offset)
+                (+ offset (cdr (seq-find (lambda (entry) (<= (car entry) offset)) shifts
+                                         '(0 . 0)))))))
+    (prisma-model-node (prisma-model-type node)
+                       :start (funcall move (prisma-model-start node))
+                       :end (funcall move (prisma-model-end node))
+                       :source-format (prisma-model-source-format node)
+                       :children (mapcar (lambda (child) (prisma-org--shift child shifts))
+                                         (prisma-model-children node))
+                       :props (prisma-model-props node))))
 
 (defun prisma-org--continuation-p (line)
   "Return non-nil when LINE continues the text of the list item above it.
 It is indented and holds no bullet, table row or #+ line, which would
 start a block of its own."
   (and (string-match-p "\\`[ \t]+[^ \t]" line)
-       (not (string-match-p "\\`[ \t]*\\(?:[-+*] \\|[0-9]+[.)] \\||\\|#\\+\\)" line))))
+       (not (string-match-p
+             "\\`[ \t]*\\(?:\\(?:[-+*]\\|[0-9]+[.)]\\)\\(?: \\|\\'\\)\\||\\|#\\+\\)" line))))
 
 (defun prisma-org--table-separator-p (line)
   "Return non-nil when LINE is an Org table hline.
@@ -586,7 +647,7 @@ a blank or structural one.  Returns (paragraph-node next-i next-pos)."
                                               (downcase line)))
                            (not (string-match "^-\\{5,\\}$" line))
                            (not (string-match "^\\s-*|" line))
-                           (not (string-match "^\\(?:- \\|[0-9]+\\. \\)" line))))))
+                           (not (string-match-p prisma-org--bullet-re line))))))
       (push (nth i lines) para-lines)
       (setq cur-pos (+ cur-pos (length (nth i lines)) 1))
       (setq i (1+ i)))
@@ -665,29 +726,24 @@ a blank or structural one.  Returns (paragraph-node next-i next-pos)."
 
 (defun prisma-org--render-list (node)
   "Render a list NODE to Org."
-  (let ((ordered (prisma-model-prop node :ordered))
-        (items (prisma-model-children node))
-        (idx 0))
-    (mapconcat (lambda (item)
-                 (setq idx (1+ idx))
-                 (prisma-org--render-list-item item ordered idx))
-               items "\n")))
+  (let ((ordered (prisma-model-prop node :ordered)))
+    (mapconcat #'identity
+               (seq-map-indexed (lambda (item i)
+                                  (prisma-org--render-list-item item ordered (1+ i)))
+                                (prisma-model-children node))
+               "\n")))
 
 (defun prisma-org--render-list-item (node ordered &optional idx)
   "Render a list-item NODE to Org.
 ORDERED non-nil emits an ordered marker using IDX (defaulting to 1);
 otherwise emits an unordered \"- \" marker."
-  (let ((marker (if ordered (format "%d. " (or idx 1)) "- "))
-        (checkbox (prisma-model-prop node :checkbox))
-        (content (prisma-org--render-children node)))
-    (concat marker
-            (pcase checkbox
-              ('checked "[X] ")
-              ('unchecked "[ ] ")
-              (_ ""))
-            ;; Indent the later lines of the item under its text.
-            (string-replace "\n" (concat "\n" (make-string (length marker) ?\s))
-                            content))))
+  (prisma-model-render-item node
+                            (if ordered (format "%d. " (or idx 1)) "- ")
+                            (pcase (prisma-model-prop node :checkbox)
+                              ('checked "[X] ")
+                              ('unchecked "[ ] ")
+                              (_ ""))
+                            #'prisma-org--render-node))
 
 (defun prisma-org--render-cell-content (cell)
   "Render CELL's inline children to a string (no surrounding padding).

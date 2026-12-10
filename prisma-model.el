@@ -120,6 +120,46 @@ unless the previous part already ends with two newlines."
         (push rendered parts)))
     (apply #'concat (nreverse parts))))
 
+(defun prisma-model-render-item (item marker checkbox render-fn)
+  "Return the text of the list ITEM, written after MARKER and CHECKBOX.
+RENDER-FN renders a block.  A first paragraph shares the line of MARKER,
+and the lines after it sit under that paragraph.  Each later block comes
+after a blank line, but a list right after a paragraph needs none."
+  (let* ((children (prisma-model-children item))
+         (lead (and (eq (prisma-model-type (car children)) 'paragraph) (car children)))
+         (blocks (if lead (cdr children) children))
+         (head (if (or lead (not (string-empty-p checkbox)))
+                   (concat marker checkbox (and lead (funcall render-fn lead)))
+                 (string-trim-right marker))))
+    (prisma-model--indent
+     (apply #'concat head
+            (seq-mapn (lambda (previous block)
+                        (concat (if (prisma-model--joins-p previous block) "\n" "\n\n")
+                                (funcall render-fn block)))
+                      (cons lead blocks) blocks))
+     (make-string (length marker) ?\s))))
+
+(defun prisma-model--joins-p (previous block)
+  "Return non-nil when BLOCK may start on the line after PREVIOUS in a list item.
+PREVIOUS is nil for the line of the marker.  A list follows a paragraph
+directly only when its first item has text, as Markdown reads a lone
+bullet after a paragraph as the underline of a heading."
+  (or (null previous)
+      (and (eq (prisma-model-type previous) 'paragraph)
+           (eq (prisma-model-type block) 'list)
+           (eq (prisma-model-type (car (prisma-model-children
+                                        (car (prisma-model-children block)))))
+               'paragraph))))
+
+(defun prisma-model--indent (text indent)
+  "Return TEXT with INDENT before each line after the first that is not empty."
+  (let ((lines (split-string text "\n")))
+    (mapconcat #'identity
+               (cons (car lines)
+                     (mapcar (lambda (line) (if (string-empty-p line) line (concat indent line)))
+                             (cdr lines)))
+               "\n")))
+
 (defun prisma-model-table-column-widths (table render-cell-fn)
   "Return the display width of each column of the `table' node TABLE.
 RENDER-CELL-FN returns the text of a `table-cell'.  Separator rows do
@@ -180,6 +220,7 @@ Standard keys :start :end :source-format :children are handled automatically."
 (prisma-model--define-node heading (:level))
 (prisma-model--define-node paragraph nil)
 (prisma-model--define-node list (:ordered))
+;; The children of a list item are blocks; a first paragraph is its text.
 (prisma-model--define-node list-item (:checkbox))
 (prisma-model--define-node code-block (:language :body))
 (prisma-model--define-node blockquote nil)

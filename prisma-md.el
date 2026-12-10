@@ -148,10 +148,12 @@ The positions of the nodes are offsets into TEXT, counted from 0."
 
 (defun prisma-md--content-node-p (type)
   "Return non-nil if TYPE is a content block node type.
-Front matter, YAML or TOML, is content too: it passes through verbatim."
+Front matter, HTML blocks, link reference definitions and the text that
+tree-sitter fails to parse are content too: they pass through verbatim."
   (member type '("section" "atx_heading" "setext_heading" "paragraph" "list"
-                 "list_item" "fenced_code_block" "block_quote" "thematic_break"
-                 "pipe_table" "minus_metadata" "plus_metadata")))
+                 "list_item" "fenced_code_block" "indented_code_block" "block_quote"
+                 "thematic_break" "pipe_table" "html_block" "link_reference_definition"
+                 "minus_metadata" "plus_metadata" "ERROR")))
 
 (defun prisma-md--process-block-children (parent inline-root text)
   "Process named children of PARENT, unwrapping sections transparently.
@@ -209,7 +211,9 @@ INLINE-ROOT is the inline tree-sitter root; TEXT is the source string."
       ("list"
        (prisma-md--process-list node inline-root text))
       ("fenced_code_block"
-       (prisma-md--process-code-block node))
+       (prisma-md--process-code-block node text))
+      ("indented_code_block"
+       (prisma-md--process-indented-code node text))
       ("block_quote"
        (prisma-md--process-blockquote node inline-root text))
       ("pipe_table"
@@ -219,8 +223,19 @@ INLINE-ROOT is the inline tree-sitter root; TEXT is the source string."
         :start start :end end :source-format 'markdown))
       (_
        (prisma-model-passthrough
-        :text (string-trim-right (substring text start end) "\n")
+        :text (string-trim-right
+               (prisma-md--slice text start end (prisma-md--holes node)) "\n")
         :start start :end end :source-format 'markdown)))))
+
+(defun prisma-md--holes (node)
+  "Return (START . END) of each block_continuation inside NODE, in order.
+A block_continuation is the prefix of a line that its containers own, such
+as the indentation of a list item or the \"> \" of a quote."
+  (seq-mapcat (lambda (child)
+                (if (string= (treesit-node-type child) "block_continuation")
+                    (list (cons (treesit-node-start child) (treesit-node-end child)))
+                  (prisma-md--holes child)))
+              (treesit-node-children node t)))
 
 (defun prisma-md--inline-children (node inline-root text)
   "Return inline children list parsed from NODE's \"inline\" child, or nil.
@@ -280,18 +295,41 @@ INLINE-ROOT and TEXT are forwarded to inline parsing."
          'unchecked)))
 
 (defun prisma-md--process-list-item (node inline-root text)
-  "Process a list_item NODE.
-INLINE-ROOT and TEXT are forwarded to inline parsing."
+  "Process a list_item NODE into a `list-item' with all of its blocks.
+Its first paragraph is the text of the item.  INLINE-ROOT and TEXT are
+forwarded to the parsing of the blocks."
   (prisma-model-list-item
    :checkbox (prisma-md--list-item-checkbox node)
-   :children (when-let* ((para (prisma-md--child-by-type node "paragraph")))
-               (prisma-md--inline-children para inline-root text))
+   :children (prisma-md--process-block-children node inline-root text)
    :start (treesit-node-start node)
    :end (treesit-node-end node)
    :source-format 'markdown))
 
-(defun prisma-md--process-code-block (node)
-  "Process a fenced_code_block NODE."
+(defun prisma-md--process-indented-code (node text)
+  "Return the `code-block' of an indented_code_block NODE in TEXT.
+After the first line, each line loses the prefix of its containers, as
+wide as the column of NODE; then each loses the four columns of code."
+  (let* ((start (treesit-node-start node))
+         (column (- start 1 (or (cl-position ?\n text :end start :from-end t) 0)))
+         (lines (split-string (substring text start (treesit-node-end node)) "\n"))
+         (body (mapcar (lambda (line)
+                         (substring line (if (string-match "\\` \\{0,3\\}\t\\|\\` \\{1,4\\}" line)
+                                             (match-end 0)
+                                           0)))
+                       (cons (car lines)
+                             (mapcar (lambda (line) (substring line (min column (length line))))
+                                     (cdr lines)))))
+         (last (cl-position-if-not (lambda (line) (string-empty-p (string-trim line)))
+                                   body :from-end t)))
+    (prisma-model-code-block
+     :language nil
+     :body (mapconcat (lambda (line) (concat line "\n")) (seq-take body (1+ (or last -1))) "")
+     :start start :end (treesit-node-end node) :source-format 'markdown)))
+
+(defun prisma-md--process-code-block (node text)
+  "Process a fenced_code_block NODE, whose body comes from TEXT.
+The body leaves out the prefix that the containers of NODE own on each
+line, such as the indentation of a list item."
   (let* ((start (treesit-node-start node))
          (end (treesit-node-end node))
          (info (prisma-md--child-by-type node "info_string"))
@@ -303,7 +341,9 @@ INLINE-ROOT and TEXT are forwarded to inline parsing."
          (content-node (prisma-md--child-by-type
                         node "code_fence_content"))
          (raw-body (if content-node
-                       (treesit-node-text content-node t)
+                       (prisma-md--slice text (treesit-node-start content-node)
+                                         (treesit-node-end content-node)
+                                         (prisma-md--holes content-node))
                      ""))
          (body (if (or (string-empty-p raw-body)
                        (string-suffix-p "\n" raw-body))
@@ -659,7 +699,7 @@ characters in HOLES."
                (if (or (string-empty-p body) (string-suffix-p "\n" body)) "" "\n")
                fence)))
     ('list (prisma-md--render-list node))
-    ('list-item (prisma-md--render-list-item node))
+    ('list-item (prisma-md--render-list-item node "- "))
     ('table (prisma-md--render-table node))
     ('blockquote
      (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
@@ -692,27 +732,22 @@ line, not only at the start as CommonMark does."
 
 (defun prisma-md--render-list (node)
   "Render a list NODE."
-  (let ((ordered (prisma-model-prop node :ordered))
-        (items (prisma-model-children node))
-        (idx 0))
-    (mapconcat (lambda (item)
-                 (setq idx (1+ idx))
-                 (let ((marker (if ordered (format "%d. " idx) "- "))
-                       (checkbox (prisma-model-prop item :checkbox))
-                       (content (prisma-md--render-children item)))
-                   (concat marker
-                           (pcase checkbox
-                             ('checked "[x] ")
-                             ('unchecked "[ ] ")
-                             (_ ""))
-                           ;; Indent the later lines of the item under its text.
-                           (string-replace "\n" (concat "\n" (make-string (length marker) ?\s))
-                                           content))))
-               items "\n")))
+  (let ((ordered (prisma-model-prop node :ordered)))
+    (mapconcat #'identity
+               (seq-map-indexed (lambda (item i)
+                                  (prisma-md--render-list-item
+                                   item (if ordered (format "%d. " (1+ i)) "- ")))
+                                (prisma-model-children node))
+               "\n")))
 
-(defun prisma-md--render-list-item (node)
-  "Render a standalone list-item NODE (fallback)."
-  (concat "- " (prisma-md--render-children node)))
+(defun prisma-md--render-list-item (node marker)
+  "Render the list-item NODE after MARKER."
+  (prisma-model-render-item node marker
+                            (pcase (prisma-model-prop node :checkbox)
+                              ('checked "[x] ")
+                              ('unchecked "[ ] ")
+                              (_ ""))
+                            #'prisma-md--render-node))
 
 (defun prisma-md--render-cell-content (cell)
   "Render the inline children of CELL, with each bare `|' as `\\|'.

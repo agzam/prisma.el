@@ -95,28 +95,53 @@
             prisma-test-gen-lines)
   "Generator of paragraphs of one or two lines.")
 
+(defconst prisma-test-gen-code-block
+  (gen/let [language (gen/elements '(nil "elisp" "text" "elisp :results output"))
+            lines (gen/vector (gen/elements prisma-test-gen-code-lines) 0 4)]
+    (prisma-model-code-block :language language
+                             :body (mapconcat (lambda (line) (concat line "\n")) lines "")))
+  "Generator of code blocks whose lines hold Org markup and fences.")
+
+(defconst prisma-test-gen-quote
+  (gen/fmap (lambda (paragraphs)
+              (prisma-model-blockquote :children (append paragraphs nil)))
+            (gen/vector prisma-test-gen-paragraph 1 2))
+  "Generator of quotes of one or two paragraphs.")
+
+(defun prisma-test-gen--list (depth)
+  "Return a generator of lists whose items hold blocks after their text.
+Those blocks hold lists DEPTH levels down at most."
+  (let ((blocks (if (< 0 depth)
+                    (gen/vector (gen/one-of [prisma-test-gen-paragraph
+                                             (prisma-test-gen--list (1- depth))
+                                             prisma-test-gen-code-block
+                                             prisma-test-gen-quote
+                                             prisma-test-gen-table])
+                                0 2)
+                  (gen/return []))))
+    (gen/let [ordered gen/boolean
+              items (gen/vector (gen/tuple (gen/elements '(nil checked unchecked))
+                                           prisma-test-gen-lines
+                                           blocks)
+                                1 3)]
+      (prisma-model-list
+       :ordered ordered
+       :children (mapcar (pcase-lambda (`[,checkbox ,lines ,nested])
+                           (prisma-model-list-item
+                            :checkbox checkbox
+                            :children (cons (prisma-model-paragraph :children lines)
+                                            (prisma-test-gen--markdown-safe (append nested nil)))))
+                         items)))))
+
 (defconst prisma-test-gen-block
   (gen/one-of
    [prisma-test-gen-paragraph
     (gen/let [level (gen/choose 1 3)
               inline prisma-test-gen-inline]
       (prisma-model-heading :level level :children inline))
-    (gen/let [ordered gen/boolean
-              items (gen/vector (gen/tuple (gen/elements '(nil checked unchecked))
-                                           prisma-test-gen-lines)
-                                1 3)]
-      (prisma-model-list
-       :ordered ordered
-       :children (mapcar (pcase-lambda (`[,checkbox ,inline])
-                           (prisma-model-list-item :checkbox checkbox :children inline))
-                         items)))
-    (gen/let [language (gen/elements '(nil "elisp" "text" "elisp :results output"))
-              lines (gen/vector (gen/elements prisma-test-gen-code-lines) 0 4)]
-      (prisma-model-code-block :language language
-                               :body (mapconcat (lambda (line) (concat line "\n")) lines "")))
-    (gen/fmap (lambda (paragraphs)
-                (prisma-model-blockquote :children (append paragraphs nil)))
-              (gen/vector prisma-test-gen-paragraph 1 2))
+    (prisma-test-gen--list 2)
+    prisma-test-gen-code-block
+    prisma-test-gen-quote
     (gen/return (prisma-model-horiz-rule))
     prisma-test-gen-table])
   "Generator of one block node.")
@@ -150,11 +175,16 @@ with a rule opens YAML front matter at the next rule."
 (defconst prisma-test-gen-noise
   (gen/fmap (lambda (pieces) (apply #'concat pieces))
             (gen/list (gen/elements
-                       ["pim" " " "\t" "\n" "\n\n" "* " "** " "- " "1. " "> " "# " "#"
-                        "*" "/" "~" "=" "+" "_" "`" "```" "[[" "]]" "][" "[" "]" "(" ")"
-                        "|" "\\" "," "!" "-----" "---" "[X] " "[ ] "
-                        "#+begin_src" "#+end_src" "#+begin_quote" "#+end_quote" "#+begin_example"])))
+                       ["pim" " " "  " "    " "\t" "\n" "\n\n" "* " "** " "- " "1. " "> " "# " "#"
+                        "*" "/" "~" "=" "+" "_" "`" "```" "~~~" "[[" "]]" "][" "[" "]" "(" ")"
+                        "|" "\\" "," "!" "-----" "---" "[X] " "[ ] " "<div>" "</div>" "<!-- "
+                        " -->" "[r]: u" "#+begin_src" "#+end_src" "#+begin_quote" "#+end_quote"
+                        "#+begin_example"])))
   "Generator of text made of Org and Markdown syntax in any order.")
+
+(defun prisma-test-gen-pims (text)
+  "Return how many times TEXT holds the word pim, the one word of the noise."
+  (seq-count (lambda (word) (string= word "pim")) (split-string text "[^a-z]+" t)))
 
 (defun prisma-test-gen-placed (node start format)
   "Return NODE with positions from START on and source FORMAT, children too."
